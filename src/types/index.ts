@@ -50,6 +50,8 @@ export interface Transaction {
   recurring_id?: string;
   transfer_account_id?: string;
   imported_id?: string;
+  /** The bank's own ID for a row imported by bank sync. */
+  provider_transaction_id?: string | null;
   created_at: string;
   updated_at: string;
   /**
@@ -507,13 +509,10 @@ export interface CreateSplitTransactionRequest {
 }
 
 // SimpleFIN Integration Types
-export interface SimpleFINConfig {
-  accessUrl: string | null;
-  lastSync: string | null;
-  autoSync: boolean;
-  syncInterval: 'manual' | 'daily' | 'weekly';
-  accountMappings: SimpleFINAccountMapping[];
-}
+//
+// The access URL is a credential and stays in Rust; nothing here carries it.
+
+export type SimpleFINSyncInterval = 'manual' | 'daily' | 'weekly';
 
 export interface SimpleFINAccountMapping {
   simplefinAccountId: string;
@@ -522,43 +521,49 @@ export interface SimpleFINAccountMapping {
   indibudgetAccountId: string | null; // null = not mapped / skip
 }
 
-export interface SimpleFINOrganization {
-  domain: string;
-  name: string;
-  sfin_url: string;
-  url: string;
+export interface SimpleFINStatus {
+  connected: boolean;
+  /** Where the access URL is kept: the OS keychain, or this budget's database when there is none. */
+  credentialStorage: 'keychain' | 'database' | null;
+  lastSync: string | null;
+  /** The last sync's failure, until a sync succeeds. */
+  lastError: string | null;
+  autoSync: boolean;
+  syncInterval: SimpleFINSyncInterval;
+  accountMappings: SimpleFINAccountMapping[];
+  pendingReviews: number;
 }
 
 export interface SimpleFINAccount {
   id: string;
   name: string;
+  institution: string;
   currency: string;
   balance: string;
-  'available-balance'?: string;
-  'balance-date': number; // Unix timestamp
-  org: SimpleFINOrganization;
-  transactions: SimpleFINTransaction[];
 }
 
-export interface SimpleFINTransaction {
+/** A synced row held back because it looks like one already in the budget. */
+export interface SimpleFINReviewItem {
   id: string;
-  posted: number; // Unix timestamp
+  account_id: string;
+  transaction_type: TransactionType;
   amount: string;
+  date: string;
   description: string;
-  payee?: string;
-  memo?: string;
-  pending: boolean;
+  payee: string | null;
+  has_provider_id: boolean;
+  matched_transaction_id: string | null;
+  matched_description: string | null;
 }
 
-export interface SimpleFINResponse {
-  errors: string[];
-  accounts: SimpleFINAccount[];
-}
-
-export interface SimpleFINSyncResult {
+export interface SimpleFINSyncReport {
+  /** An automatic sync that was not due, or found another sync running. */
+  skipped: boolean;
   accountsFound: number;
-  transactionsImported: number;
-  transactionsSkipped: number;
+  imported: number;
+  skippedDuplicates: number;
+  skippedPending: number;
+  needsReview: SimpleFINReviewItem[];
   errors: string[];
 }
 

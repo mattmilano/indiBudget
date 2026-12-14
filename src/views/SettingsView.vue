@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, watch, nextTick } from 'vue';
+import { ref, computed, onMounted, watch, nextTick } from 'vue';
 import { save, open } from '@tauri-apps/plugin-dialog';
 import * as api from '../services/api';
 import * as simplefin from '../services/simplefin';
@@ -13,7 +13,14 @@ import {
   MIN_BACKUP_PASSWORD_LENGTH,
   describeRestoreResult,
 } from '../utils/backup';
-import type { EncryptionStatus, BackupMetadata, RestoreReport, SimpleFINConfig, SimpleFINAccount } from '../types';
+import type {
+  EncryptionStatus,
+  BackupMetadata,
+  RestoreReport,
+  SimpleFINStatus,
+  SimpleFINSyncReport,
+  SimpleFINReviewItem,
+} from '../types';
 
 const { currentTheme, setTheme } = useTheme();
 const accountsStore = useAccountsStore();
@@ -137,8 +144,7 @@ onMounted(async () => {
   // Load accounts for SimpleFIN mapping
   await accountsStore.fetchAccounts();
 
-  // Load SimpleFIN config
-  simplefinConfig.value = await simplefin.getConfig();
+  await loadSimplefin();
 });
 
 const currencies = [
@@ -403,22 +409,28 @@ async function changeEncryptionPassword() {
   }
 }
 
-// SimpleFIN Integration State - initialized empty, loaded asynchronously
-const simplefinConfig = ref<SimpleFINConfig>({
-  accessUrl: null,
+// SimpleFIN bank sync. The access URL never comes to this screen: Rust keeps
+// it in the keychain and makes every request, and this screen sees only the
+// connection's status and the results of a sync.
+const simplefinStatus = ref<SimpleFINStatus>({
+  connected: false,
+  credentialStorage: null,
   lastSync: null,
+  lastError: null,
   autoSync: false,
   syncInterval: 'manual',
   accountMappings: [],
+  pendingReviews: 0,
 });
-const simplefinAccessUrl = ref('');
+const simplefinToken = ref('');
 const simplefinMessage = ref('');
 const simplefinError = ref('');
 const simplefinLoading = ref(false);
 const simplefinProgress = ref('');
-const simplefinAccounts = ref<SimpleFINAccount[]>([]);
 const showAccountMapping = ref(false);
-const simplefinSyncResult = ref<{ imported: number; skipped: number; errors: string[] } | null>(null);
+const simplefinSyncResult = ref<SimpleFINSyncReport | null>(null);
+const simplefinReviews = ref<SimpleFINReviewItem[]>([]);
+const simplefinStorageNote = computed(() => simplefin.describeStorage(simplefinStatus.value));
 
 // Helper to ensure UI updates before heavy operations
 function waitForPaint(): Promise<void> {
@@ -431,6 +443,13 @@ function waitForPaint(): Promise<void> {
   });
 }
 
+/** Commands answer with a sentence; Tauri hands it over as a plain string. */
+function sentenceFrom(e: unknown, fallback: string): string {
+  if (e instanceof Error && e.message) return e.message;
+  if (typeof e === 'string' && e) return e;
+  return fallback;
+}
+
 function clearSimplefinMessages() {
   simplefinMessage.value = '';
   simplefinError.value = '';
@@ -438,44 +457,41 @@ function clearSimplefinMessages() {
   simplefinSyncResult.value = null;
 }
 
-async function testSimplefinConnection() {
+async function loadSimplefin() {
+  try {
+    simplefinStatus.value = await api.simplefinStatus();
+    simplefinReviews.value =
+      simplefinStatus.value.pendingReviews > 0 ? await api.simplefinReviewItems() : [];
+  } catch (e) {
+    // Refused while connected to someone else's budget: bank sync belongs to
+    // the budget on this computer.
+    simplefinError.value = sentenceFrom(e, 'Bank sync settings could not be loaded.');
+  }
+}
+
+async function connectSimplefin() {
   clearSimplefinMessages();
 
-  if (!simplefinAccessUrl.value.trim()) {
-    simplefinError.value = 'Please enter your SimpleFIN access URL.';
+  if (!simplefinToken.value.trim()) {
+    simplefinError.value = 'Paste the setup token from your SimpleFIN Bridge account first.';
     return;
   }
 
   simplefinLoading.value = true;
-  simplefinProgress.value = 'Testing connection...';
+  simplefinProgress.value = 'Connecting to SimpleFIN...';
   await nextTick();
   await waitForPaint();
 
   try {
-    const result = await simplefin.testConnection(simplefinAccessUrl.value);
-
-    if (result.success) {
-      simplefinAccounts.value = result.accounts;
-      simplefinMessage.value = `Connected successfully! Found ${result.accounts.length} account(s).`;
-
-      // Create default mappings
-      const mappings = simplefin.createDefaultMappings(result.accounts);
-
-      // Save the access URL and mappings
-      simplefinConfig.value = {
-        ...simplefinConfig.value,
-        accessUrl: simplefinAccessUrl.value,
-        accountMappings: mappings,
-      };
-      await simplefin.saveConfig(simplefinConfig.value);
-
-      // Show account mapping modal
-      showAccountMapping.value = true;
-    } else {
-      simplefinError.value = result.error || 'Failed to connect to SimpleFIN.';
-    }
+    const result = await api.simplefinConnect(simplefinToken.value);
+    simplefinToken.value = '';
+    simplefinStatus.value = result.status;
+    simplefinMessage.value = `Connected. Found ${result.accounts.length} account(s). Choose which indiBudget account each one imports into.`;
+    showAccountMapping.value = true;
   } catch (e) {
-    simplefinError.value = e instanceof Error ? e.message : 'Failed to connect to SimpleFIN.';
+    simplefinError.value = sentenceFrom(e, 'indiBudget could not connect to SimpleFIN.');
+    // The token may have been claimed before a later step failed.
+    await loadSimplefin();
   } finally {
     simplefinLoading.value = false;
     simplefinProgress.value = '';
@@ -485,74 +501,101 @@ async function testSimplefinConnection() {
 async function syncSimplefin() {
   clearSimplefinMessages();
 
-  if (!simplefinConfig.value.accessUrl) {
-    simplefinError.value = 'SimpleFIN is not connected. Please connect first.';
+  if (!simplefinStatus.value.connected) {
+    simplefinError.value = 'SimpleFIN is not connected. Connect it first.';
     return;
   }
 
-  // Check if there are any mapped accounts
-  const mappedAccounts = simplefinConfig.value.accountMappings.filter(m => m.indibudgetAccountId);
+  const mappedAccounts = simplefinStatus.value.accountMappings.filter(m => m.indibudgetAccountId);
   if (mappedAccounts.length === 0) {
-    simplefinError.value = 'No accounts are mapped. Please map at least one account.';
+    simplefinError.value = 'No accounts are mapped. Choose an indiBudget account for at least one SimpleFIN account.';
     showAccountMapping.value = true;
     return;
   }
 
   simplefinLoading.value = true;
+  simplefinProgress.value = 'Syncing with SimpleFIN...';
   await nextTick();
   await waitForPaint();
 
   try {
-    const result = await simplefin.syncTransactions(
-      simplefinConfig.value.accessUrl,
-      simplefinConfig.value.accountMappings,
-      (msg) => { simplefinProgress.value = msg; }
-    );
+    const result = await api.simplefinSync(false);
+    simplefinSyncResult.value = result;
+    simplefinReviews.value = result.needsReview;
 
-    simplefinSyncResult.value = {
-      imported: result.transactionsImported,
-      skipped: result.transactionsSkipped,
-      errors: result.errors,
-    };
-
+    const summary = `Imported ${result.imported}, skipped ${result.skippedDuplicates} already in your budget.`;
     if (result.errors.length === 0) {
-      simplefinMessage.value = `Sync complete! Imported ${result.transactionsImported} transactions, skipped ${result.transactionsSkipped} duplicates.`;
+      simplefinMessage.value = `Sync complete. ${summary}`;
     } else {
-      simplefinError.value = `Sync completed with ${result.errors.length} error(s). Imported ${result.transactionsImported}, skipped ${result.transactionsSkipped}.`;
+      simplefinError.value = `Sync finished with ${result.errors.length} problem(s). ${summary}`;
     }
-
-    // Update last sync in config
-    simplefinConfig.value = await simplefin.getConfig();
   } catch (e) {
-    simplefinError.value = e instanceof Error ? e.message : 'Sync failed.';
+    simplefinError.value = sentenceFrom(e, 'The sync did not finish.');
   } finally {
     simplefinLoading.value = false;
     simplefinProgress.value = '';
+    await loadSimplefin();
+  }
+}
+
+async function refreshSimplefinAccounts() {
+  clearSimplefinMessages();
+  simplefinLoading.value = true;
+  try {
+    simplefinStatus.value = (await api.simplefinListAccounts()).status;
+  } catch (e) {
+    simplefinError.value = sentenceFrom(e, 'indiBudget could not fetch your accounts from SimpleFIN.');
+  } finally {
+    simplefinLoading.value = false;
+  }
+}
+
+async function saveSimplefinPreferences() {
+  const s = simplefinStatus.value;
+  // Turning auto-sync on with no frequency chosen yet means daily.
+  if (s.autoSync && s.syncInterval === 'manual') s.syncInterval = 'daily';
+  try {
+    simplefinStatus.value = await api.simplefinSavePreferences(s.autoSync, s.syncInterval, s.accountMappings);
+  } catch (e) {
+    simplefinError.value = sentenceFrom(e, 'Bank sync settings could not be saved.');
+    await loadSimplefin();
   }
 }
 
 async function updateAccountMapping(simplefinAccountId: string, indibudgetAccountId: string | null) {
-  const mapping = simplefinConfig.value.accountMappings.find(m => m.simplefinAccountId === simplefinAccountId);
+  const mapping = simplefinStatus.value.accountMappings.find(m => m.simplefinAccountId === simplefinAccountId);
   if (mapping) {
     mapping.indibudgetAccountId = indibudgetAccountId;
-    await simplefin.saveConfig(simplefinConfig.value);
+    await saveSimplefinPreferences();
   }
-}
-
-async function saveSimplefinConfig() {
-  await simplefin.saveConfig(simplefinConfig.value);
 }
 
 async function disconnectSimplefin() {
-  if (confirm('Are you sure you want to disconnect SimpleFIN? Your imported transactions will remain.')) {
-    await simplefin.clearConfig();
-    simplefinConfig.value = await simplefin.getConfig();
-    simplefinAccessUrl.value = '';
-    simplefinAccounts.value = [];
-    showAccountMapping.value = false;
+  if (confirm('Disconnect SimpleFIN? indiBudget will forget its access to your banks on this computer. Transactions already imported stay.')) {
     clearSimplefinMessages();
-    simplefinMessage.value = 'SimpleFIN disconnected.';
+    try {
+      simplefinStatus.value = await api.simplefinDisconnect();
+      simplefinReviews.value = [];
+      showAccountMapping.value = false;
+      simplefinMessage.value = 'SimpleFIN disconnected.';
+    } catch (e) {
+      simplefinError.value = sentenceFrom(e, 'SimpleFIN could not be disconnected.');
+    }
   }
+}
+
+async function resolveSimplefinReview(id: string, importIt: boolean) {
+  try {
+    simplefinReviews.value = await api.simplefinResolveReview(id, importIt);
+    simplefinStatus.value.pendingReviews = simplefinReviews.value.length;
+  } catch (e) {
+    simplefinError.value = sentenceFrom(e, 'That transaction could not be updated.');
+    await loadSimplefin();
+  }
+}
+
+function accountName(id: string): string {
+  return accountsStore.accounts.find(a => a.id === id)?.name ?? 'Unknown account';
 }
 
 function formatLastSync(dateStr: string | null): string {
@@ -1079,23 +1122,25 @@ function formatLastSync(dateStr: string | null): string {
           </div>
 
           <!-- Not connected: show setup form -->
-          <div v-if="!simplefinConfig.accessUrl" class="space-y-4">
+          <div v-if="!simplefinStatus.connected" class="space-y-4">
             <div>
               <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-                SimpleFIN Access URL
+                SimpleFIN Setup Token
               </label>
               <input
-                v-model="simplefinAccessUrl"
+                v-model="simplefinToken"
                 type="password"
-                placeholder="Paste your access URL from SimpleFIN"
+                autocomplete="off"
+                placeholder="Paste your setup token from SimpleFIN Bridge"
                 class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white font-mono text-sm"
               />
               <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                Get this from your SimpleFIN dashboard after connecting your banks.
+                Create a setup token in your SimpleFIN Bridge account after connecting your banks. It works once:
+                indiBudget exchanges it for access that is kept in this computer's keychain.
               </p>
             </div>
             <button
-              @click="testSimplefinConnection"
+              @click="connectSimplefin"
               :disabled="simplefinLoading"
               class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50 flex items-center gap-2"
             >
@@ -1118,15 +1163,28 @@ function formatLastSync(dateStr: string | null): string {
                 <span class="text-sm font-medium text-green-700 dark:text-green-400">SimpleFIN Connected</span>
               </div>
               <span class="text-sm text-gray-500 dark:text-gray-400">
-                {{ simplefinConfig.accountMappings.filter(m => m.indibudgetAccountId).length }} of {{ simplefinConfig.accountMappings.length }} accounts mapped
+                {{ simplefinStatus.accountMappings.filter(m => m.indibudgetAccountId).length }} of {{ simplefinStatus.accountMappings.length }} accounts mapped
               </span>
             </div>
+
+            <!-- Where the credential is kept -->
+            <p
+              v-if="simplefinStorageNote"
+              :class="simplefinStatus.credentialStorage === 'database'
+                ? 'px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-300 text-sm'
+                : 'text-xs text-gray-500 dark:text-gray-400'"
+            >
+              {{ simplefinStorageNote }}
+            </p>
 
             <!-- Last sync info -->
             <div class="flex items-center justify-between py-2 px-3 bg-gray-50 dark:bg-gray-700/50 rounded-lg">
               <span class="text-sm text-gray-600 dark:text-gray-400">Last sync:</span>
-              <span class="text-sm font-medium text-gray-900 dark:text-white">{{ formatLastSync(simplefinConfig.lastSync) }}</span>
+              <span class="text-sm font-medium text-gray-900 dark:text-white">{{ formatLastSync(simplefinStatus.lastSync) }}</span>
             </div>
+            <p v-if="simplefinStatus.lastError && !simplefinError" class="text-sm text-red-600 dark:text-red-400">
+              The last sync did not finish: {{ simplefinStatus.lastError }}
+            </p>
 
             <!-- Action buttons -->
             <div class="flex flex-wrap gap-3">
@@ -1161,10 +1219,10 @@ function formatLastSync(dateStr: string | null): string {
             <!-- Sync results -->
             <div v-if="simplefinSyncResult" class="pt-2">
               <p class="text-sm text-gray-600 dark:text-gray-400">
-                Last sync: {{ simplefinSyncResult.imported }} imported, {{ simplefinSyncResult.skipped }} duplicates skipped
+                Last sync: {{ simplefinSyncResult.imported }} imported, {{ simplefinSyncResult.skippedDuplicates }} already in your budget<span v-if="simplefinSyncResult.skippedPending">, {{ simplefinSyncResult.skippedPending }} still pending at the bank</span>
               </p>
               <div v-if="simplefinSyncResult.errors.length > 0" class="mt-2 text-sm text-red-600 dark:text-red-400">
-                <p class="font-medium">Errors:</p>
+                <p class="font-medium">Problems:</p>
                 <ul class="list-disc list-inside">
                   <li v-for="(error, i) in simplefinSyncResult.errors.slice(0, 5)" :key="i">{{ error }}</li>
                   <li v-if="simplefinSyncResult.errors.length > 5">
@@ -1174,6 +1232,48 @@ function formatLastSync(dateStr: string | null): string {
               </div>
             </div>
 
+            <!-- Rows held back because they look like ones already in the budget -->
+            <div v-if="simplefinReviews.length > 0" class="pt-4 border-t border-gray-200 dark:border-gray-700">
+              <h3 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Needs Review</h3>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">
+                These look like transactions already in your budget, so they were not imported. Import any that are
+                genuinely separate; skip the rest. Either way, later syncs will not ask again.
+              </p>
+              <ul class="space-y-2">
+                <li
+                  v-for="item in simplefinReviews"
+                  :key="item.id"
+                  class="flex items-start justify-between gap-3 p-3 bg-amber-50 dark:bg-amber-900/20 rounded-lg"
+                >
+                  <div class="text-sm">
+                    <p class="font-medium text-gray-900 dark:text-white">
+                      {{ item.description }}
+                      <span class="font-normal text-gray-600 dark:text-gray-400">
+                        · {{ item.transaction_type === 'expense' ? '−' : '+' }}{{ item.amount }} · {{ item.date }}
+                      </span>
+                    </p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                      {{ accountName(item.account_id) }}<span v-if="item.matched_description">; looks like “{{ item.matched_description }}”</span><span v-if="!item.has_provider_id">; the bank sent no ID for it</span>
+                    </p>
+                  </div>
+                  <div class="flex gap-2 shrink-0">
+                    <button
+                      @click="resolveSimplefinReview(item.id, true)"
+                      class="px-3 py-1 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+                    >
+                      Import
+                    </button>
+                    <button
+                      @click="resolveSimplefinReview(item.id, false)"
+                      class="px-3 py-1 text-sm bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors"
+                    >
+                      Skip
+                    </button>
+                  </div>
+                </li>
+              </ul>
+            </div>
+
             <!-- Auto-sync settings -->
             <div class="pt-4 border-t border-gray-200 dark:border-gray-700">
               <h3 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">Auto-Sync Settings</h3>
@@ -1181,21 +1281,21 @@ function formatLastSync(dateStr: string | null): string {
                 <div class="flex items-center justify-between">
                   <div>
                     <p class="text-sm text-gray-900 dark:text-white">Enable Auto-Sync</p>
-                    <p class="text-xs text-gray-500 dark:text-gray-400">Automatically sync when opening the app</p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">Sync automatically while indiBudget is open, when the chosen interval has passed</p>
                   </div>
                   <input
-                    v-model="simplefinConfig.autoSync"
+                    v-model="simplefinStatus.autoSync"
                     type="checkbox"
                     class="w-5 h-5 rounded-sm border-gray-300 dark:border-gray-600"
-                    @change="saveSimplefinConfig"
+                    @change="saveSimplefinPreferences"
                   />
                 </div>
-                <div v-if="simplefinConfig.autoSync" class="flex items-center gap-3">
+                <div v-if="simplefinStatus.autoSync" class="flex items-center gap-3">
                   <label class="text-sm text-gray-600 dark:text-gray-400">Sync frequency:</label>
                   <select
-                    v-model="simplefinConfig.syncInterval"
+                    v-model="simplefinStatus.syncInterval"
                     class="px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                    @change="saveSimplefinConfig"
+                    @change="saveSimplefinPreferences"
                   >
                     <option value="daily">Daily</option>
                     <option value="weekly">Weekly</option>
@@ -1229,14 +1329,24 @@ function formatLastSync(dateStr: string | null): string {
             <p class="text-sm text-gray-600 dark:text-gray-400 mb-4">
               Map each SimpleFIN account to an indiBudget account. Transactions will be imported from mapped accounts only.
             </p>
+            <p v-if="simplefinError" class="mb-4 px-3 py-2 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400 text-sm">
+              {{ simplefinError }}
+            </p>
 
-            <div v-if="simplefinConfig.accountMappings.length === 0" class="text-center py-8 text-gray-500">
-              No accounts found. Please reconnect SimpleFIN.
+            <div v-if="simplefinStatus.accountMappings.length === 0" class="text-center py-8 text-gray-500 space-y-3">
+              <p>No accounts yet.</p>
+              <button
+                @click="refreshSimplefinAccounts"
+                :disabled="simplefinLoading"
+                class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50"
+              >
+                {{ simplefinLoading ? 'Fetching...' : 'Fetch accounts from SimpleFIN' }}
+              </button>
             </div>
 
             <div v-else class="space-y-4">
               <div
-                v-for="mapping in simplefinConfig.accountMappings"
+                v-for="mapping in simplefinStatus.accountMappings"
                 :key="mapping.simplefinAccountId"
                 class="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg"
               >

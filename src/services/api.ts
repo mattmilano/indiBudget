@@ -40,6 +40,12 @@ import type {
   BatchCategorizeResult,
   UserCategoryRule,
   SplitPart,
+  SimpleFINStatus,
+  SimpleFINAccount,
+  SimpleFINAccountMapping,
+  SimpleFINSyncInterval,
+  SimpleFINSyncReport,
+  SimpleFINReviewItem,
 } from '../types';
 
 /**
@@ -215,8 +221,12 @@ export const getBillReminders = (daysAhead?: number) =>
 export const sendBillNotification = (title: string, body: string) =>
   invoke<void>('send_bill_notification', { title, body });
 
-export const checkAndSendNotifications = (daysBefore: number, showAmount: boolean) =>
-  invoke<number>('check_and_send_notifications', { daysBefore, showAmount });
+/**
+ * Raise reminders for bills coming due. `onlyNew` skips any bill already
+ * announced for the same due date, so scheduled checks never repeat one.
+ */
+export const checkAndSendNotifications = (daysBefore: number, showAmount: boolean, onlyNew = false) =>
+  invoke<number>('check_and_send_notifications', { daysBefore, showAmount, onlyNew });
 
 // Encryption
 export const getEncryptionStatus = () =>
@@ -343,52 +353,37 @@ export const unsplitTransaction = async (parentTransactionId: string): Promise<v
   });
 };
 
-// SimpleFIN Integration - Import a single transaction with duplicate detection
-export const importSingleTransaction = async (
-  request: CreateTransactionRequest,
-  importedId: string
-): Promise<{ imported: boolean; duplicate: boolean; transaction?: Transaction }> => {
-  // Check for existing transaction with same imported_id in notes
-  // or same date + description + amount + account (fallback)
-  const existingTransactions = await getTransactions({
-    account_ids: [request.account_id],
-    start_date: request.date,
-    end_date: request.date,
-  });
+// Bank sync (SimpleFIN). Host-only: the credential lives in this computer's
+// keychain and every request to SimpleFIN is made from Rust. `invoke` refuses
+// these while connected to someone else's budget, which is right: an import
+// would land in this computer's budget, not the one on screen.
+export const simplefinStatus = () => invoke<SimpleFINStatus>('simplefin_status');
 
-  // Check for duplicate by looking for the imported_id marker in notes
-  const isDuplicate = existingTransactions.some(tx => {
-    // Check if notes contain the imported_id
-    if (tx.notes?.includes(importedId)) {
-      return true;
-    }
-    // Fallback: check if same date, amount, and similar description
-    if (
-      tx.date === request.date &&
-      Math.abs(parseFloat(tx.amount) - parseFloat(request.amount)) < 0.01 &&
-      tx.description.toLowerCase().includes(request.description.toLowerCase().substring(0, 20))
-    ) {
-      return true;
-    }
-    return false;
-  });
+/** Connect with a setup token (or an access URL from an older version). */
+export const simplefinConnect = (token: string) =>
+  invoke<{ status: SimpleFINStatus; accounts: SimpleFINAccount[] }>('simplefin_connect', { token });
 
-  if (isDuplicate) {
-    return { imported: false, duplicate: true };
-  }
+export const simplefinListAccounts = () =>
+  invoke<{ status: SimpleFINStatus; accounts: SimpleFINAccount[] }>('simplefin_list_accounts');
 
-  // Add the imported_id to notes for future duplicate detection
-  const notesWithId = request.notes
-    ? `${request.notes} [ID:${importedId}]`
-    : `[ID:${importedId}]`;
+export const simplefinSavePreferences = (
+  autoSync: boolean,
+  syncInterval: SimpleFINSyncInterval,
+  accountMappings: SimpleFINAccountMapping[]
+) =>
+  invoke<SimpleFINStatus>('simplefin_save_preferences', { autoSync, syncInterval, accountMappings });
 
-  const transaction = await createTransaction({
-    ...request,
-    notes: notesWithId,
-  });
+/** `automatic` syncs only when the saved interval says one is due. */
+export const simplefinSync = (automatic = false) =>
+  invoke<SimpleFINSyncReport>('simplefin_sync', { automatic });
 
-  return { imported: true, duplicate: false, transaction };
-};
+export const simplefinDisconnect = () => invoke<SimpleFINStatus>('simplefin_disconnect');
+
+export const simplefinReviewItems = () => invoke<SimpleFINReviewItem[]>('simplefin_review_items');
+
+/** Import a held row after all, or leave it out for good. Answers what is still waiting. */
+export const simplefinResolveReview = (id: string, importIt: boolean) =>
+  invoke<SimpleFINReviewItem[]>('simplefin_resolve_review', { id, import: importIt });
 
 // ---------------------------------------------------------------------------
 // Multi-user: edit holds, the news beat, people and machines.

@@ -52,6 +52,16 @@ pub const HOST_ONLY: &[(&str, &str)] = &[
     ("get_setting", "the settings store holds this machine's private key"),
     ("set_setting", "the settings store holds this machine's private key"),
     ("delete_setting", "the settings store holds this machine's private key"),
+    // Bank sync uses a credential kept in this computer's keychain and
+    // imports into this computer's budget.
+    ("simplefin_status", "bank sync belongs to the host's own credential"),
+    ("simplefin_connect", "bank sync belongs to the host's own credential"),
+    ("simplefin_list_accounts", "bank sync belongs to the host's own credential"),
+    ("simplefin_save_preferences", "bank sync belongs to the host's own credential"),
+    ("simplefin_sync", "bank sync belongs to the host's own credential"),
+    ("simplefin_disconnect", "bank sync belongs to the host's own credential"),
+    ("simplefin_review_items", "bank sync belongs to the host's own credential"),
+    ("simplefin_resolve_review", "bank sync belongs to the host's own credential"),
 ];
 
 /// Turn a repository error into a sentence.

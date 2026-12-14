@@ -132,6 +132,15 @@ pub fn run() {
             commands::get_setting,
             commands::set_setting,
             commands::delete_setting,
+            // Bank sync (SimpleFIN). Host-only: the credential is this computer's.
+            commands::simplefin::simplefin_status,
+            commands::simplefin::simplefin_connect,
+            commands::simplefin::simplefin_list_accounts,
+            commands::simplefin::simplefin_save_preferences,
+            commands::simplefin::simplefin_sync,
+            commands::simplefin::simplefin_disconnect,
+            commands::simplefin::simplefin_review_items,
+            commands::simplefin::simplefin_resolve_review,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

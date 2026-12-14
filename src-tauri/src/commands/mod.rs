@@ -74,6 +74,7 @@ fn validate_write_path(path: &str) -> Result<PathBuf, String> {
 }
 
 pub mod multiuser;
+pub mod simplefin;
 
 /// Where the budget is kept, if that is a risky place, and the warning has not
 /// been dismissed.
@@ -1655,55 +1656,54 @@ pub fn send_bill_notification(
     Ok(())
 }
 
+/// Raise a desktop notification for each bill coming due.
+///
+/// `only_new` is the scheduler asking: a bill is announced once per due date,
+/// however often the check runs or the app is reopened. Pressing Check Now
+/// leaves it off and shows everything in the window again, and what it shows
+/// counts as announced, so the scheduler does not repeat it.
 #[tauri::command]
 pub fn check_and_send_notifications(
     state: State<AppState>,
     app: tauri::AppHandle,
     days_before: i32,
     show_amount: bool,
+    only_new: Option<bool>,
 ) -> Result<usize, String> {
     use tauri_plugin_notification::NotificationExt;
 
-    let reminders = with_db(&state, |db| {
-        db.with_connection(|conn| {
-            let recurring = repository::get_all_recurring(conn)?;
-            let accounts = repository::get_all_accounts(conn)?;
-            let categories = repository::get_all_categories(conn)?;
+    let reminders = with_db(&state, |db| ops_get_bill_reminders(db, Some(days_before)))?;
+    let already = if only_new.unwrap_or(false) {
+        with_db(&state, |db| db.with_connection(services::notifications::announced))?
+    } else {
+        Default::default()
+    };
 
-            let account_map: std::collections::HashMap<String, String> =
-                accounts.into_iter().map(|a| (a.id, a.name)).collect();
-            let category_map: std::collections::HashMap<String, String> =
-                categories.into_iter().map(|c| (c.id, c.name)).collect();
+    let mut shown = Vec::new();
+    for reminder in services::notifications::to_announce(&reminders, days_before, &already) {
+        let title = services::notifications::format_notification_title(reminder);
+        let body = services::notifications::format_notification_body(reminder, show_amount);
 
-            Ok(services::notifications::get_bill_reminders(
-                &recurring,
-                &account_map,
-                &category_map,
-                days_before,
-            ))
-        })
-    })?;
-
-    let mut sent = 0;
-    for reminder in &reminders {
-        if reminder.days_until <= days_before as i64 {
-            let title = services::notifications::format_notification_title(reminder);
-            let body = services::notifications::format_notification_body(reminder, show_amount);
-
-            if app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(&body)
-                .show()
-                .is_ok()
-            {
-                sent += 1;
-            }
+        if app
+            .notification()
+            .builder()
+            .title(&title)
+            .body(&body)
+            .show()
+            .is_ok()
+        {
+            shown.push(reminder);
         }
     }
 
-    Ok(sent)
+    if !shown.is_empty() {
+        with_db(&state, |db| {
+            db.with_connection(|conn| {
+                services::notifications::record_announced(conn, &shown, chrono::Utc::now().date_naive())
+            })
+        })?;
+    }
+    Ok(shown.len())
 }
 
 // Encryption Commands
@@ -1829,8 +1829,19 @@ pub fn get_default_backup_path() -> String {
 
 // App Settings Commands (secure storage for sensitive config like SimpleFIN)
 
+/// Bank sync keeps its settings, and on a computer without a keychain its
+/// access URL, in the same table. Those go through the SimpleFIN commands only,
+/// so the window cannot read the credential back by asking for it by name.
+fn refuse_bank_sync_key(key: &str) -> Result<(), String> {
+    if key.starts_with(services::simplefin::SETTINGS_PREFIX) {
+        return Err("Bank sync settings can only be changed from the Bank Sync section of Settings.".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_setting(state: State<AppState>, key: String) -> Result<Option<String>, String> {
+    refuse_bank_sync_key(&key)?;
     with_db(&state, |db| {
         db.with_connection(|conn| repository::get_setting(conn, &key))
     })
@@ -1838,6 +1849,7 @@ pub fn get_setting(state: State<AppState>, key: String) -> Result<Option<String>
 
 #[tauri::command]
 pub fn set_setting(state: State<AppState>, key: String, value: String) -> Result<(), String> {
+    refuse_bank_sync_key(&key)?;
     with_db(&state, |db| {
         db.with_connection(|conn| repository::set_setting(conn, &key, &value))
     })
@@ -1845,6 +1857,7 @@ pub fn set_setting(state: State<AppState>, key: String, value: String) -> Result
 
 #[tauri::command]
 pub fn delete_setting(state: State<AppState>, key: String) -> Result<(), String> {
+    refuse_bank_sync_key(&key)?;
     with_db(&state, |db| {
         db.with_connection(|conn| repository::delete_setting(conn, &key))
     })

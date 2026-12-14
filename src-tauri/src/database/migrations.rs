@@ -30,6 +30,7 @@ pub fn run_all(conn: &Connection) -> DbResult<()> {
         (MIGRATION_010_MULTI_USER_BOUNDARY, 10),
         (MIGRATION_011_USERS_AND_GRANTS, 11),
         (MIGRATION_012_PAIRED_DEVICES, 12),
+        (MIGRATION_014_PROVIDER_TRANSACTION_IDS, 14),
     ];
 
     for (sql, version) in migrations {
@@ -404,4 +405,57 @@ const MIGRATION_012_PAIRED_DEVICES: &str = r#"
     );
 
     CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash);
+"#;
+
+// Bank-sync identity: the provider's own transaction ID, kept in a column of
+// its own.
+//
+// SimpleFIN imports used to write the bank's ID into the notes as `[ID:...]`
+// and, when that marker was missing, fall back to matching text and amount —
+// which folded two genuinely identical purchases into one. The ID now has a
+// column, unique per account, so a repeated sync can only ever find the row it
+// made before. Two accounts may share an ID: providers only promise uniqueness
+// within an account.
+//
+// Existing imports are given their ID from the notes marker so the first sync
+// after upgrading recognises them. `UPDATE OR IGNORE` leaves a row alone rather
+// than failing the upgrade if two old rows somehow carry the same marker.
+//
+// `import_review` holds rows a sync could not place with confidence: no ID, or
+// an ID the budget has never seen, but text, amount and date matching a row
+// entered some other way. They wait there for a person to import or dismiss
+// them, and the decision is remembered so the next sync does not ask again.
+const MIGRATION_014_PROVIDER_TRANSACTION_IDS: &str = r#"
+    ALTER TABLE transactions ADD COLUMN provider_transaction_id TEXT;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_provider_id
+        ON transactions(account_id, provider_transaction_id)
+        WHERE provider_transaction_id IS NOT NULL;
+
+    UPDATE OR IGNORE transactions
+    SET provider_transaction_id = 'simplefin:' || substr(
+            substr(notes, instr(notes, '[ID:simplefin:') + 14),
+            1,
+            instr(substr(notes, instr(notes, '[ID:simplefin:') + 14), ']') - 1
+        )
+    WHERE provider_transaction_id IS NULL
+      AND instr(notes, '[ID:simplefin:') > 0
+      AND instr(substr(notes, instr(notes, '[ID:simplefin:') + 14), ']') > 1;
+
+    CREATE TABLE IF NOT EXISTS import_review (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider_transaction_id TEXT,
+        fingerprint TEXT NOT NULL,
+        transaction_type TEXT NOT NULL,
+        amount TEXT NOT NULL,
+        date TEXT NOT NULL,
+        description TEXT NOT NULL,
+        payee TEXT,
+        notes TEXT,
+        matched_transaction_id TEXT,
+        state TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        UNIQUE (account_id, fingerprint)
+    );
 "#;
