@@ -3,6 +3,14 @@ use rusqlite::Connection;
 use super::DbResult;
 
 pub fn run_all(conn: &Connection) -> DbResult<()> {
+    run_until(conn, i32::MAX)
+}
+
+/// Bring the schema up to `last` and no further.
+///
+/// For tests that need a database exactly as an older release left it, so a
+/// migration's backfill can be run against real old rows.
+pub fn run_until(conn: &Connection, last: i32) -> DbResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_version (
             version INTEGER PRIMARY KEY
@@ -30,10 +38,11 @@ pub fn run_all(conn: &Connection) -> DbResult<()> {
         (MIGRATION_010_MULTI_USER_BOUNDARY, 10),
         (MIGRATION_011_USERS_AND_GRANTS, 11),
         (MIGRATION_012_PAIRED_DEVICES, 12),
+        (MIGRATION_013_TRANSFER_DIRECTION, 13),
     ];
 
     for (sql, version) in migrations {
-        if version > current_version {
+        if version > current_version && version <= last {
             conn.execute_batch(sql)?;
             conn.execute(
                 "INSERT INTO schema_version (version) VALUES (?1)",
@@ -404,4 +413,78 @@ const MIGRATION_012_PAIRED_DEVICES: &str = r#"
     );
 
     CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(token_hash);
+"#;
+
+// Transfer direction, stored rather than guessed.
+//
+// Until now a balance decided which way a transfer moved money by reading the
+// start of its description, "Transfer to …" or "Transfer from …". Editing the
+// description silently stopped the transfer moving money at all. Each side now
+// says which way it goes.
+//
+// The backfill takes, in order:
+//   1. the description, for rows that still start the way the app wrote them;
+//   2. the other side of the pair, for a row whose description was edited but
+//      whose partner's was not — the two always go opposite ways;
+//   3. for a pair where both descriptions were edited, the order they were
+//      written in: `create_transfer` always wrote the outgoing side first.
+// A row none of these settles keeps no direction and, as before, moves no
+// money; nothing that balanced yesterday is moved by guesswork today.
+//
+// `substr` rather than LIKE, because LIKE ignores case and the old check did
+// not.
+const MIGRATION_013_TRANSFER_DIRECTION: &str = r#"
+    ALTER TABLE transactions ADD COLUMN transfer_direction TEXT
+        CHECK (transfer_direction IN ('out', 'in'));
+
+    UPDATE transactions SET transfer_direction = 'in'
+    WHERE transaction_type = 'transfer'
+      AND substr(description, 1, 13) = 'Transfer from';
+
+    UPDATE transactions SET transfer_direction = 'out'
+    WHERE transaction_type = 'transfer'
+      AND transfer_direction IS NULL
+      AND substr(description, 1, 11) = 'Transfer to';
+
+    UPDATE transactions SET transfer_direction = (
+        SELECT CASE partner.transfer_direction WHEN 'in' THEN 'out' ELSE 'in' END
+        FROM transactions AS partner
+        WHERE partner.transfer_pair_id = transactions.transfer_pair_id
+          AND partner.id <> transactions.id
+          AND partner.transfer_direction IS NOT NULL
+        LIMIT 1
+    )
+    WHERE transaction_type = 'transfer'
+      AND transfer_direction IS NULL
+      AND transfer_pair_id IS NOT NULL;
+
+    UPDATE transactions SET transfer_direction = CASE
+        WHEN created_at < (
+            SELECT partner.created_at FROM transactions AS partner
+            WHERE partner.transfer_pair_id = transactions.transfer_pair_id
+              AND partner.id <> transactions.id
+            LIMIT 1
+        ) THEN 'out'
+        WHEN created_at > (
+            SELECT partner.created_at FROM transactions AS partner
+            WHERE partner.transfer_pair_id = transactions.transfer_pair_id
+              AND partner.id <> transactions.id
+            LIMIT 1
+        ) THEN 'in'
+    END
+    WHERE transaction_type = 'transfer'
+      AND transfer_direction IS NULL
+      AND transfer_pair_id IS NOT NULL
+      AND (SELECT COUNT(*) FROM transactions AS pair
+           WHERE pair.transfer_pair_id = transactions.transfer_pair_id) = 2;
+
+    -- The Transactions list pages in this order, newest first, with the id as
+    -- the tie-breaker that makes every position in it unique.
+    CREATE INDEX IF NOT EXISTS idx_transactions_page
+        ON transactions(date DESC, created_at DESC, id DESC);
+
+    -- Split parts are looked up by their parent when a split is remade or
+    -- removed.
+    CREATE INDEX IF NOT EXISTS idx_transactions_parent
+        ON transactions(parent_transaction_id);
 "#;

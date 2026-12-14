@@ -11,7 +11,7 @@ use super::{after_delete, after_write, db_err, ok, Written};
 use crate::boundary::leases::{check_row_version, Leasable};
 use crate::boundary::registry::{decode, BoundaryCtx, Registry};
 use crate::boundary::{Area, BoundaryError, Required, Stamped};
-use crate::database::repository;
+use crate::database::{repository, DatabaseError};
 use crate::models::*;
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +40,30 @@ struct Wrapped<T> {
 #[derive(Debug, Deserialize)]
 struct Filtered {
     filter: TransactionFilter,
+}
+
+#[derive(Debug, Deserialize)]
+struct Paged {
+    #[serde(default)]
+    filter: TransactionFilter,
+    page: PageRequest,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParentId {
+    parent_transaction_id: String,
+}
+
+/// A repository refusal is already a sentence meant for the person; anything
+/// else went wrong underneath.
+impl From<DatabaseError> for BoundaryError {
+    fn from(e: DatabaseError) -> Self {
+        match e {
+            DatabaseError::InvalidData(sentence) => BoundaryError::invalid(sentence),
+            other => BoundaryError::internal(other.to_string()),
+        }
+    }
 }
 
 // ------------------------------------------------------------- accounts
@@ -84,17 +108,13 @@ fn h_get_account(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError>
 
 fn h_update_account(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let request: UpdateAccountRequest = decode::<Wrapped<_>>(args.clone())?.request;
-    guard_version(ctx, &args, Stamped::Accounts, "account", &request.id)?;
-
     let id = request.id.clone();
-    ctx.db
-        .with_connection(|conn| {
-            let mut account = repository::get_account(conn, &id)?;
-            // The same merge the local screen applies.
-            request.apply_to(&mut account);
-            repository::update_account(conn, &account)
-        })
-        .map_err(db_err)?;
+    guarded_update(ctx, &args, Stamped::Accounts, "account", &id, |conn| {
+        let mut account = repository::get_account(conn, &id)?;
+        // The same merge the local screen applies.
+        request.apply_to(&mut account);
+        Ok(repository::update_account(conn, &account)?)
+    })?;
 
     after_write(
         ctx,
@@ -152,6 +172,17 @@ fn h_get_transactions(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryE
         .map_err(db_err)?)
 }
 
+/// One page of the Transactions list. The whole list can be larger than one
+/// message to another computer is allowed to be, so the filtering, counting
+/// and totals happen here and only the page travels.
+fn h_get_transactions_page(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
+    let Paged { filter, page } = decode(args)?;
+    ok(ctx
+        .db
+        .with_connection(|conn| repository::get_transactions_page(conn, &filter, page))
+        .map_err(db_err)?)
+}
+
 fn h_get_transaction(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let args: ById = decode(args)?;
     ok(ctx
@@ -166,18 +197,14 @@ fn h_get_transaction_count(ctx: &BoundaryCtx, _args: Value) -> Result<Value, Bou
 
 fn h_update_transaction(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let request: UpdateTransactionRequest = decode::<Wrapped<_>>(args.clone())?.request;
+    let id = request.id.clone();
     // Transactions have no edit hold, so this optimistic check is the only
     // thing standing between two people editing the same row.
-    guard_version(ctx, &args, Stamped::Transactions, "transaction", &request.id)?;
-
-    let id = request.id.clone();
-    ctx.db
-        .with_connection(|conn| {
-            let mut tx = repository::get_transaction(conn, &id)?;
-            request.apply_to(&mut tx);
-            repository::update_transaction(conn, &tx)
-        })
-        .map_err(db_err)?;
+    guarded_update(ctx, &args, Stamped::Transactions, "transaction", &id, |conn| {
+        let mut tx = repository::get_transaction(conn, &id)?;
+        request.apply_to(&mut tx);
+        Ok(repository::update_transaction(conn, &tx)?)
+    })?;
 
     after_write(
         ctx,
@@ -209,10 +236,84 @@ fn h_create_transfer(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryEr
     let result = crate::commands::ops_create_transfer(ctx.db, request)
         .map_err(BoundaryError::invalid)?;
 
-    // Both sides moved, so both accounts are worth re-reading.
-    after_delete(ctx, Area::Money, "transaction", &result.from_transaction_id, None);
-    after_delete(ctx, Area::Money, "transaction", &result.to_transaction_id, None);
+    // Both sides are new rows, stamped with who made them and announced so
+    // both accounts are re-read.
+    after_write(ctx, transaction_written(&result.from_transaction_id, true))?;
+    after_write(ctx, transaction_written(&result.to_transaction_id, true))?;
     ok(result)
+}
+
+// ---------------------------------------------------------------- splits
+
+/// Split a transaction into parts, or replace the parts it has, in one change.
+///
+/// This used to be several separate calls from the screen; a failure between
+/// them left a parent marked as split with only some of its parts, or none,
+/// and the money it carried counted wrongly until someone noticed.
+fn h_split_transaction(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
+    let request: SplitRequest = decode::<Wrapped<_>>(args.clone())?.request;
+    let parent_id = request.parent_transaction_id.clone();
+    let (result, removed) = guarded_update(ctx, &args, Stamped::Transactions, "transaction", &parent_id, |conn| {
+        let removed: Vec<String> = repository::get_split_parts(conn, &parent_id)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        Ok((repository::save_split(conn, &request)?, removed))
+    })?;
+    announce_split(ctx, &parent_id, &removed, &result.parts)?;
+    let parent = settled(ctx, |conn| repository::get_transaction(conn, &parent_id))?;
+    let parts = settled(ctx, |conn| repository::get_split_parts(conn, &parent_id))?;
+    ok(SplitResult { parent, parts })
+}
+
+/// Undo a split, removing its parts, in one change.
+fn h_remove_split(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
+    let ParentId { parent_transaction_id: parent_id } = decode(args.clone())?;
+    let removed = guarded_update(ctx, &args, Stamped::Transactions, "transaction", &parent_id, |conn| {
+        let removed: Vec<String> = repository::get_split_parts(conn, &parent_id)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        repository::remove_split(conn, &parent_id)?;
+        Ok(removed)
+    })?;
+    announce_split(ctx, &parent_id, &removed, &[])?;
+    ok(settled(ctx, |conn| repository::get_transaction(conn, &parent_id))?)
+}
+
+fn h_get_split_parts(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
+    let ParentId { parent_transaction_id: parent_id } = decode(args)?;
+    ok(ctx
+        .db
+        .with_connection(|conn| repository::get_split_parts(conn, &parent_id))
+        .map_err(db_err)?)
+}
+
+/// Stamp and announce everything a split change touched, once it has landed.
+fn announce_split(
+    ctx: &BoundaryCtx,
+    parent_id: &str,
+    removed: &[String],
+    added: &[Transaction],
+) -> Result<(), BoundaryError> {
+    for id in removed.iter().filter(|id| !added.iter().any(|t| &t.id == *id)) {
+        after_delete(ctx, Area::Money, "transaction", id, None);
+    }
+    for part in added {
+        after_write(ctx, transaction_written(&part.id, true))?;
+    }
+    after_write(ctx, transaction_written(parent_id, false))
+}
+
+fn transaction_written(id: &str, is_new: bool) -> Written<'_> {
+    Written {
+        table: Stamped::Transactions,
+        area: Area::Money,
+        record_kind: "transaction",
+        id,
+        is_new,
+        leasable: None,
+    }
 }
 
 // ------------------------------------------------------------- calendar
@@ -227,24 +328,36 @@ fn h_get_calendar_events(ctx: &BoundaryCtx, args: Value) -> Result<Value, Bounda
 
 // --------------------------------------------------------------- shared
 
-/// Apply the optimistic check when the caller supplied a version.
+/// Check the version the caller started from and make the change, as one.
 ///
 /// A caller that sends `expected_row_version` is asking to be told if the row
 /// moved under them. The edit screens send the version the record had when the
 /// form opened. One that omits it — an older client, or a quick toggle that
 /// has no form to keep — takes the older last-write-wins behaviour.
-pub(super) fn guard_version(
+///
+/// The check and the write happen under one hold of the connection and inside
+/// one SQLite transaction. Checked separately, two saves started from the same
+/// version could both pass the check before either wrote, and the second
+/// would silently replace the first. A refused save writes nothing, so the
+/// person's draft on screen is the only copy of their change and stays there.
+pub(super) fn guarded_update<T>(
     ctx: &BoundaryCtx,
     args: &Value,
     table: Stamped,
     label: &str,
     id: &str,
-) -> Result<(), BoundaryError> {
-    let Some(expected) = args.get("expected_row_version").and_then(|v| v.as_i64()) else {
-        return Ok(());
-    };
+    write: impl FnOnce(&rusqlite::Connection) -> Result<T, BoundaryError>,
+) -> Result<T, BoundaryError> {
+    let expected = args.get("expected_row_version").and_then(|v| v.as_i64());
     ctx.db
-        .with_connection(|conn| Ok(check_row_version(conn, table, label, id, expected)))
+        .with_connection(|conn| {
+            Ok(repository::all_or_nothing(conn, |conn| {
+                if let Some(expected) = expected {
+                    check_row_version(conn, table, label, id, expected)?;
+                }
+                write(conn)
+            }))
+        })
         .map_err(db_err)?
 }
 
@@ -294,6 +407,14 @@ pub fn register(registry: &mut Registry) {
         h_delete_transaction,
     );
     registry.register("create_transfer", Required::write(Area::Money), h_create_transfer);
+    registry.register(
+        "get_transactions_page",
+        Required::read(Area::Money),
+        h_get_transactions_page,
+    );
+    registry.register("split_transaction", Required::write(Area::Money), h_split_transaction);
+    registry.register("remove_split", Required::write(Area::Money), h_remove_split);
+    registry.register("get_split_parts", Required::read(Area::Money), h_get_split_parts);
 
     // Row-level data, so it answers to Money rather than Reports.
     registry.register(

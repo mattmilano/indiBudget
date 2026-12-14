@@ -1,5 +1,6 @@
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{params, Connection, Row};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, Row};
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
@@ -72,6 +73,10 @@ fn transaction_from_row(row: &Row) -> rusqlite::Result<Transaction> {
             .map(|s| parse_datetime(&s))
             .unwrap_or_else(Utc::now),
         row_version: row.get(18)?,
+        transfer_direction: row
+            .get::<_, Option<String>>(19)?
+            .as_deref()
+            .and_then(TransferDirection::parse),
     })
 }
 
@@ -175,180 +180,148 @@ pub fn create_account(conn: &Connection, account: &Account) -> DbResult<()> {
     Ok(())
 }
 
-/// Compute the current balance for an account from its transactions.
-/// Balance = starting_balance + income - expense
-/// Transfers: outgoing (-) and incoming (+) are determined by transfer_account_id
-pub fn compute_account_balance(conn: &Connection, account_id: &str) -> DbResult<Decimal> {
-    // Sum all transactions for this account:
-    // - income adds to balance
-    // - expense subtracts from balance
-    // - transfer with transfer_account_id set: this is the DESTINATION side (incoming = +)
-    // - transfer without transfer_account_id: this is the SOURCE side (outgoing = -)
-    //
-    // With our linked transfer model, both sides have transfer_account_id set to the OTHER account.
-    // So we need a different approach: transfers are zero-sum at the macro level.
-    // The outgoing side has transfer_account_id pointing to destination.
-    // The incoming side has transfer_account_id pointing to source.
-    //
-    // Simpler approach: Look at each transfer and determine if this account is source or dest:
-    // - If account_id matches AND transfer_account_id is set: this is SOURCE (outgoing, subtract)
-    // - If transfer_account_id matches account_id: this is DEST... but wait, transfer_account_id
-    //   points to the OTHER account, not this one.
-    //
-    // Actually, both transactions in a transfer have their own account_id and transfer_account_id
-    // pointing to the counterpart. So:
-    // - From-side: account_id = source, transfer_account_id = dest
-    // - To-side: account_id = dest, transfer_account_id = source
-    //
-    // For balance computation, we need to know which side is which. The simplest marker is:
-    // the from-side creates an "outgoing" transaction (should subtract from balance)
-    // the to-side creates an "incoming" transaction (should add to balance)
-    //
-    // We differentiate by checking if the current account is in the "from" position or "to" position.
-    // But since both have their account_id set to the account they affect, and transfer_account_id
-    // pointing to the counterpart, we can use a description-based heuristic or we need another field.
-    //
-    // For now, let's use the fact that we control the description format:
-    // - From-side description starts with "Transfer to"
-    // - To-side description starts with "Transfer from"
-    //
-    // But that's fragile. Better: for now, treat all transfers as zero (since they net out).
-    // The balance effect comes from income/expense only. This matches how reports work.
-    //
-    // Actually, let's reconsider. With derived balances, each account should see:
-    // - Outgoing transfer: -amount
-    // - Incoming transfer: +amount
-    //
-    // Since both sides have transfer_account_id pointing to the OTHER account:
-    // - If the description contains "to" it's outgoing (but fragile)
-    // - Better: the from-side's transfer_account_id is the destination
-    //           the to-side's transfer_account_id is the source
-    //
-    // So for account X:
-    // - Rows where account_id = X AND transfer_account_id IS NOT NULL:
-    //   These are transfers INVOLVING X. But is X source or dest?
-    //   The answer depends on which side of the pair this row is.
-    //
-    // The cleanest solution: add a is_transfer_source boolean field. But for now,
-    // let's use this logic: if account_id = X and description contains "Transfer to",
-    // it's outgoing (-). If description contains "Transfer from", it's incoming (+).
-    //
-    // Fetch amounts as strings and sum in Rust to avoid float precision loss.
-    // Exclude is_split=true transactions (split parents) to prevent double-counting.
-    let mut stmt = conn.prepare(
-        "SELECT amount, transaction_type, description FROM transactions
-         WHERE account_id = ?1 AND is_split = 0"
-    )?;
+// ------------------------------------------------------------------ balances
+//
+// A balance is the opening balance plus the balance effect of every posted row
+// (see the posted rule in `models::transaction`). Amounts are decimal text, so
+// they are summed here as `Decimal` rather than by SQLite, whose SUM would turn
+// them into floating point.
+//
+// Every screen asks for balances, and while one request holds the connection
+// every other waits — including other people's, when sharing. So the read
+// takes only the four columns it needs, skips rows that do not count in SQL,
+// and borrows each value from SQLite rather than copying it into a new string
+// per row. Measured over 20,000 rows that is quicker than letting SQLite group
+// the amounts first (its sort costs more than it saves) and quicker than
+// copying the rows out to add up after letting go of the connection.
 
-    let mut delta = Decimal::ZERO;
-    let rows = stmt.query_map([account_id], |row| {
-        let amount_str: String = row.get(0)?;
-        let tx_type: String = row.get(1)?;
-        let description: String = row.get(2)?;
-        Ok((amount_str, tx_type, description))
-    })?;
+/// Each account's movement from its opening balance, optionally for one
+/// account and only from rows dated before a day.
+pub fn read_balance_deltas(
+    conn: &Connection,
+    account_id: Option<&str>,
+    before: Option<NaiveDate>,
+) -> DbResult<std::collections::HashMap<String, Decimal>> {
+    let mut sql = format!(
+        "SELECT account_id, transaction_type, transfer_direction, amount
+         FROM transactions WHERE {POSTED_SQL}"
+    );
+    let mut values: Vec<SqlValue> = Vec::new();
+    if let Some(id) = account_id {
+        values.push(SqlValue::Text(id.to_string()));
+        sql.push_str(&format!(" AND account_id = ?{}", values.len()));
+    }
+    if let Some(day) = before {
+        values.push(SqlValue::Text(day.format("%Y-%m-%d").to_string()));
+        sql.push_str(&format!(" AND date < ?{}", values.len()));
+    }
 
-    for row in rows.flatten() {
-        let (amount_str, tx_type, description) = row;
-        let amount = Decimal::from_str(&amount_str).unwrap_or(Decimal::ZERO);
-
-        match tx_type.as_str() {
-            "income" => delta += amount,
-            "expense" => delta -= amount,
-            "transfer" => {
-                if description.starts_with("Transfer from") {
-                    delta += amount;
-                } else if description.starts_with("Transfer to") {
-                    delta -= amount;
-                }
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(values))?;
+    let mut deltas: std::collections::HashMap<String, Decimal> = std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        let account = text(row, 0)?;
+        let direction = row
+            .get_ref(2)?
+            .as_str_or_null()
+            .map_err(|e| DatabaseError::Sqlite(e.into()))?
+            .and_then(TransferDirection::parse);
+        // The SQL kept posted rows only; the rule is applied again through
+        // the one function that knows it, so the sign is decided in one place.
+        let effect = posted_balance_effect(
+            text(row, 1)?,
+            false,
+            TransactionStatus::Cleared.as_str(),
+            direction,
+            parse_decimal(text(row, 3)?),
+        );
+        match deltas.get_mut(account) {
+            Some(delta) => *delta += effect,
+            None => {
+                deltas.insert(account.to_string(), effect);
             }
-            _ => {}
         }
     }
-
-    Ok(delta)
+    Ok(deltas)
 }
 
-/// Compute balances for all accounts efficiently.
-/// Returns a map of account_id -> transaction_delta (not including starting_balance).
-/// Uses Rust Decimal arithmetic to avoid float precision loss.
-/// Excludes is_split=true transactions (split parents) to prevent double-counting.
-pub fn compute_all_account_balances(conn: &Connection) -> DbResult<std::collections::HashMap<String, Decimal>> {
-    use std::collections::HashMap;
-
-    let mut stmt = conn.prepare(
-        "SELECT account_id, amount, transaction_type, description FROM transactions
-         WHERE is_split = 0"
-    )?;
-
-    let mut balances: HashMap<String, Decimal> = HashMap::new();
-    let rows = stmt.query_map([], |row| {
-        let account_id: String = row.get(0)?;
-        let amount_str: String = row.get(1)?;
-        let tx_type: String = row.get(2)?;
-        let description: String = row.get(3)?;
-        Ok((account_id, amount_str, tx_type, description))
-    })?;
-
-    for row in rows.flatten() {
-        let (account_id, amount_str, tx_type, description) = row;
-        let amount = Decimal::from_str(&amount_str).unwrap_or(Decimal::ZERO);
-
-        let effect = match tx_type.as_str() {
-            "income" => amount,
-            "expense" => -amount,
-            "transfer" => {
-                if description.starts_with("Transfer from") {
-                    amount
-                } else if description.starts_with("Transfer to") {
-                    -amount
-                } else {
-                    Decimal::ZERO
-                }
-            }
-            _ => Decimal::ZERO,
-        };
-
-        *balances.entry(account_id).or_insert(Decimal::ZERO) += effect;
-    }
-
-    Ok(balances)
+/// A text column borrowed from the row rather than copied.
+fn text<'r>(row: &'r Row, index: usize) -> DbResult<&'r str> {
+    row.get_ref(index)?
+        .as_str()
+        .map_err(|e| DatabaseError::Sqlite(e.into()))
 }
+
+/// How far an account has moved from its opening balance.
+pub fn compute_account_balance(conn: &Connection, account_id: &str) -> DbResult<Decimal> {
+    Ok(read_balance_deltas(conn, Some(account_id), None)?
+        .remove(account_id)
+        .unwrap_or(Decimal::ZERO))
+}
+
+/// How far every account has moved from its opening balance.
+pub fn compute_all_account_balances(
+    conn: &Connection,
+) -> DbResult<std::collections::HashMap<String, Decimal>> {
+    read_balance_deltas(conn, None, None)
+}
+
+const ACCOUNT_COLUMNS: &str = "id, name, account_type, starting_balance, currency, institution, account_number_last4, is_active, created_at, updated_at, row_version";
 
 pub fn get_account(conn: &Connection, id: &str) -> DbResult<Account> {
-    let mut account = conn.query_row(
-        "SELECT id, name, account_type, starting_balance, currency, institution, account_number_last4, is_active, created_at, updated_at, row_version
-         FROM accounts WHERE id = ?1",
-        [id],
-        account_from_row,
-    )
-    .map_err(|_| DatabaseError::NotFound)?;
+    let mut account = conn
+        .query_row(
+            &format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = ?1"),
+            [id],
+            account_from_row,
+        )
+        .map_err(|_| DatabaseError::NotFound)?;
 
-    // Compute current balance from transactions
     let delta = compute_account_balance(conn, id)?;
     account.balance = account.starting_balance + delta;
 
     Ok(account)
 }
 
-pub fn get_all_accounts(conn: &Connection) -> DbResult<Vec<Account>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, account_type, starting_balance, currency, institution, account_number_last4, is_active, created_at, updated_at, row_version
-         FROM accounts WHERE is_active = 1 ORDER BY name",
-    )?;
-    let mut accounts: Vec<Account> = stmt
+fn read_active_accounts(conn: &Connection) -> DbResult<Vec<Account>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE is_active = 1 ORDER BY name"
+    ))?;
+    let accounts = stmt
         .query_map([], account_from_row)?
         .filter_map(|r| r.ok())
         .collect();
+    Ok(accounts)
+}
 
-    // Compute balances for all accounts efficiently
-    let balance_deltas = compute_all_account_balances(conn)?;
+pub fn get_all_accounts(conn: &Connection) -> DbResult<Vec<Account>> {
+    let mut accounts = read_active_accounts(conn)?;
+    let deltas = read_balance_deltas(conn, None, None)?;
     for account in &mut accounts {
-        let delta = balance_deltas.get(&account.id).copied().unwrap_or(Decimal::ZERO);
+        let delta = deltas.get(&account.id).copied().unwrap_or(Decimal::ZERO);
         account.balance = account.starting_balance + delta;
     }
-
     Ok(accounts)
+}
+
+/// What the active accounts held in total at the start of a day: their
+/// opening balances plus every posted row dated before it.
+pub fn total_balance_before(conn: &Connection, day: NaiveDate) -> DbResult<Decimal> {
+    let accounts = read_active_accounts(conn)?;
+    let deltas = read_balance_deltas(conn, None, Some(day))?;
+    Ok(accounts
+        .iter()
+        .map(|a| a.starting_balance + deltas.get(&a.id).copied().unwrap_or(Decimal::ZERO))
+        .sum())
+}
+
+/// The ids of the active accounts, for reports that follow their balances.
+pub fn active_account_ids(conn: &Connection) -> DbResult<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT id FROM accounts WHERE is_active = 1")?;
+    let ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
 }
 
 pub fn update_account(conn: &Connection, account: &Account) -> DbResult<()> {
@@ -378,12 +351,61 @@ pub fn delete_account(conn: &Connection, id: &str) -> DbResult<()> {
     Ok(())
 }
 
-// Transaction Repository
+// --------------------------------------------------------- all-or-nothing
+
+/// Run `f` so that either everything it writes lands or none of it does.
+///
+/// A savepoint rather than BEGIN, so it nests: inside a transaction it is a
+/// part that can be undone alone, and outside one it is the transaction. Every
+/// caller holds the one connection's lock throughout, so nothing else can
+/// interleave with the writes either.
+pub fn all_or_nothing<T, E>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<DatabaseError>,
+{
+    conn.execute_batch("SAVEPOINT all_or_nothing")
+        .map_err(|e| E::from(DatabaseError::Sqlite(e)))?;
+    match f(conn) {
+        Ok(value) => {
+            conn.execute_batch("RELEASE SAVEPOINT all_or_nothing")
+                .map_err(|e| E::from(DatabaseError::Sqlite(e)))?;
+            Ok(value)
+        }
+        Err(e) => {
+            // ROLLBACK TO undoes the writes; RELEASE then closes the savepoint,
+            // which would otherwise leave a transaction open behind it.
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT all_or_nothing; RELEASE SAVEPOINT all_or_nothing",
+            );
+            Err(e)
+        }
+    }
+}
+
+// ------------------------------------------------------------- transactions
+
+const TX_COLUMNS: &str = "id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
+         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
+         imported_id, created_at, updated_at, row_version, transfer_direction";
+
 pub fn create_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
+    // A transfer written without a direction comes from before directions
+    // were stored — an old backup, say — and still says which way it went in
+    // the words the app gave it.
+    let direction = match tx.transaction_type {
+        TransactionType::Transfer => tx
+            .transfer_direction
+            .or_else(|| TransferDirection::from_legacy_description(&tx.description)),
+        _ => None,
+    };
     conn.execute(
         "INSERT INTO transactions (id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
-         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id, imported_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id, imported_id, created_at, updated_at,
+         transfer_direction)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             tx.id,
             tx.account_id,
@@ -403,6 +425,7 @@ pub fn create_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
             tx.imported_id,
             tx.created_at.to_rfc3339(),
             tx.updated_at.to_rfc3339(),
+            direction.map(|d| d.as_str()),
         ],
     )?;
     Ok(())
@@ -411,10 +434,7 @@ pub fn create_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
 /// Get the paired transaction for a transfer (the other side).
 pub fn get_transfer_pair(conn: &Connection, transfer_pair_id: &str, exclude_id: &str) -> DbResult<Option<Transaction>> {
     conn.query_row(
-        "SELECT id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
-         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
-         imported_id, created_at, updated_at, row_version
-         FROM transactions WHERE transfer_pair_id = ?1 AND id != ?2",
+        &format!("SELECT {TX_COLUMNS} FROM transactions WHERE transfer_pair_id = ?1 AND id != ?2"),
         params![transfer_pair_id, exclude_id],
         transaction_from_row,
     )
@@ -425,148 +445,314 @@ pub fn get_transfer_pair(conn: &Connection, transfer_pair_id: &str, exclude_id: 
     })
 }
 
-/// Delete a transaction and its paired transfer if it has one.
-/// Uses a transaction to ensure atomicity.
+/// Delete a transaction together with whatever cannot stand without it: the
+/// other side of a transfer, and the parts of a split.
 pub fn delete_transaction_with_pair(conn: &Connection, id: &str) -> DbResult<()> {
-    // First, check if this transaction has a transfer_pair_id
     let pair_id: Option<String> = conn
         .query_row(
             "SELECT transfer_pair_id FROM transactions WHERE id = ?1",
             [id],
             |row| row.get(0),
         )
-        .ok();
+        .ok()
+        .flatten();
 
-    // Use a savepoint for atomicity (works within existing transaction context)
-    conn.execute("SAVEPOINT delete_pair", [])?;
-
-    let result = (|| {
-        // Delete the transaction
+    all_or_nothing(conn, |conn| {
+        // Parts first: they refer to their parent.
+        conn.execute("DELETE FROM transactions WHERE parent_transaction_id = ?1", [id])?;
         conn.execute("DELETE FROM transactions WHERE id = ?1", [id])?;
-
-        // If there was a pair, delete the paired transaction too
         if let Some(ref pair_id) = pair_id {
             conn.execute(
                 "DELETE FROM transactions WHERE transfer_pair_id = ?1 AND id != ?2",
                 params![pair_id, id],
             )?;
         }
-
-        Ok::<(), DatabaseError>(())
-    })();
-
-    match result {
-        Ok(()) => {
-            conn.execute("RELEASE SAVEPOINT delete_pair", [])?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK TO SAVEPOINT delete_pair", []);
-            Err(e)
-        }
-    }
+        Ok(())
+    })
 }
 
 pub fn get_transaction(conn: &Connection, id: &str) -> DbResult<Transaction> {
     conn.query_row(
-        "SELECT id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
-         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
-         imported_id, created_at, updated_at, row_version
-         FROM transactions WHERE id = ?1",
+        &format!("SELECT {TX_COLUMNS} FROM transactions WHERE id = ?1"),
         [id],
         transaction_from_row,
     )
     .map_err(|_| DatabaseError::NotFound)
 }
 
+/// The newest first, with the id last so that every row has one place in the
+/// order — without it, two rows saved in the same instant could swap between
+/// one page and the next, and one would be shown twice and the other never.
+const PAGE_ORDER: &str = "ORDER BY date DESC, created_at DESC, id DESC";
+
+/// A filter as SQL conditions and their values.
+fn filter_conditions(filter: &TransactionFilter) -> (Vec<String>, Vec<SqlValue>) {
+    let mut conditions: Vec<String> = Vec::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    fn placeholders(values: &mut Vec<SqlValue>, items: impl IntoIterator<Item = String>) -> String {
+        let mut marks = Vec::new();
+        for item in items {
+            values.push(SqlValue::Text(item));
+            marks.push(format!("?{}", values.len()));
+        }
+        marks.join(", ")
+    }
+
+    if let Some(start) = filter.start_date {
+        values.push(SqlValue::Text(start.format("%Y-%m-%d").to_string()));
+        conditions.push(format!("date >= ?{}", values.len()));
+    }
+    if let Some(end) = filter.end_date {
+        values.push(SqlValue::Text(end.format("%Y-%m-%d").to_string()));
+        conditions.push(format!("date <= ?{}", values.len()));
+    }
+    // An empty list asks for rows in none of them, which is no rows.
+    if let Some(ids) = &filter.account_ids {
+        if ids.is_empty() {
+            conditions.push("0".into());
+        } else {
+            let marks = placeholders(&mut values, ids.iter().cloned());
+            conditions.push(format!("account_id IN ({marks})"));
+        }
+    }
+    if let Some(ids) = &filter.category_ids {
+        if ids.is_empty() {
+            conditions.push("0".into());
+        } else {
+            let marks = placeholders(&mut values, ids.iter().cloned());
+            conditions.push(format!("category_id IN ({marks})"));
+        }
+    }
+    if filter.uncategorized == Some(true) {
+        conditions.push("category_id IS NULL".into());
+    }
+    if let Some(types) = &filter.transaction_types {
+        if types.is_empty() {
+            conditions.push("0".into());
+        } else {
+            let marks = placeholders(&mut values, types.iter().map(|t| t.as_str().to_string()));
+            conditions.push(format!("transaction_type IN ({marks})"));
+        }
+    }
+    if let Some(statuses) = &filter.status {
+        if statuses.is_empty() {
+            conditions.push("0".into());
+        } else {
+            let marks = placeholders(&mut values, statuses.iter().map(|s| s.as_str().to_string()));
+            conditions.push(format!("status IN ({marks})"));
+        }
+    }
+    if let Some(search) = filter.search_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // LIKE ignores case, as the search always has. The pattern's own
+        // wildcards are escaped so "50%" finds "50%" rather than everything.
+        let escaped = search
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        values.push(SqlValue::Text(format!("%{escaped}%")));
+        let n = values.len();
+        let mut fields = vec![
+            format!("description LIKE ?{n} ESCAPE '\\'"),
+            format!("payee LIKE ?{n} ESCAPE '\\'"),
+        ];
+        if filter.search_notes == Some(true) {
+            fields.push(format!("notes LIKE ?{n} ESCAPE '\\'"));
+        }
+        conditions.push(format!("({})", fields.join(" OR ")));
+    }
+    (conditions, values)
+}
+
+fn where_clause(conditions: &[String]) -> String {
+    if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    }
+}
+
+/// The amount bounds, which stay in Rust: amounts are decimal text, and
+/// comparing them in SQLite would compare them as floating point.
+fn within_amounts(filter: &TransactionFilter, tx: &Transaction) -> bool {
+    filter.min_amount.map_or(true, |min| tx.amount >= min)
+        && filter.max_amount.map_or(true, |max| tx.amount <= max)
+}
+
 pub fn get_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> DbResult<Vec<Transaction>> {
-    // Build dynamic SQL query with WHERE clauses for efficiency
-    let base_sql = "SELECT id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
-         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
-         imported_id, created_at, updated_at, row_version
-         FROM transactions";
-
-    let mut conditions: Vec<String> = Vec::new();
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-
-    // Build WHERE conditions
-    if let Some(ref start) = filter.start_date {
-        conditions.push(format!("date >= ?{}", params.len() + 1));
-        params.push(Box::new(start.format("%Y-%m-%d").to_string()));
-    }
-
-    if let Some(ref end) = filter.end_date {
-        conditions.push(format!("date <= ?{}", params.len() + 1));
-        params.push(Box::new(end.format("%Y-%m-%d").to_string()));
-    }
-
-    // Build full SQL
-    let sql = if conditions.is_empty() {
-        format!("{} ORDER BY date DESC, created_at DESC", base_sql)
-    } else {
-        format!(
-            "{} WHERE {} ORDER BY date DESC, created_at DESC",
-            base_sql,
-            conditions.join(" AND ")
-        )
-    };
-
+    let (conditions, values) = filter_conditions(filter);
+    let sql = format!(
+        "SELECT {TX_COLUMNS} FROM transactions{} {PAGE_ORDER}",
+        where_clause(&conditions)
+    );
     let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values), transaction_from_row)?;
 
-    // Convert params to references for rusqlite
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(param_refs.as_slice(), |row| transaction_from_row(row))?;
-
-    let mut transactions = Vec::new();
-
-    for result in rows {
-        match result {
-            Ok(tx) => {
-                // Apply remaining filters that are harder to express in SQL
-                if let Some(ref account_ids) = filter.account_ids {
-                    if !account_ids.contains(&tx.account_id) {
-                        continue;
-                    }
-                }
-                if let Some(ref category_ids) = filter.category_ids {
-                    if let Some(ref cat_id) = tx.category_id {
-                        if !category_ids.contains(cat_id) {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                if let Some(ref search) = filter.search_text {
-                    let search_lower = search.to_lowercase();
-                    if !tx.description.to_lowercase().contains(&search_lower)
-                        && !tx
-                            .payee
-                            .as_ref()
-                            .map_or(false, |p| p.to_lowercase().contains(&search_lower))
-                    {
-                        continue;
-                    }
-                }
-                transactions.push(tx);
-            }
-            Err(_) => {
-                // Skip malformed rows - this can happen with schema changes
-                // or corrupted data. The transaction is simply not included.
-            }
-        }
-    }
-
-    Ok(transactions)
+    // Malformed rows are skipped rather than failing the whole list.
+    Ok(rows
+        .filter_map(|r| r.ok())
+        .filter(|tx| within_amounts(filter, tx))
+        .collect())
 }
 
+/// Every posted row in a date range — the rows reports are built from.
+pub fn get_posted_transactions(
+    conn: &Connection,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+) -> DbResult<Vec<Transaction>> {
+    let filter = TransactionFilter {
+        start_date: start,
+        end_date: end,
+        ..Default::default()
+    };
+    let (mut conditions, values) = filter_conditions(&filter);
+    conditions.push(POSTED_SQL.to_string());
+    let sql = format!(
+        "SELECT {TX_COLUMNS} FROM transactions{} {PAGE_ORDER}",
+        where_clause(&conditions)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values), transaction_from_row)?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// One page of the rows matching a filter, with the count and posted totals
+/// of all of them.
+///
+/// The filtering, counting and totals happen here so that only the page
+/// itself has to travel: a whole budget's rows can be larger than one
+/// message to another computer may be.
+pub fn get_transactions_page(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    page: PageRequest,
+) -> DbResult<TransactionPage> {
+    let limit = page.limit.clamp(1, MAX_PAGE_ROWS);
+    let offset = page.offset;
+
+    if filter.min_amount.is_some() || filter.max_amount.is_some() {
+        // Amount bounds are checked in Rust, so the database cannot count or
+        // page past them. Rare enough to do the plain way.
+        let all = get_transactions(conn, filter)?;
+        let mut totals = PostedTotals::default();
+        for tx in &all {
+            totals.add(tx.flow());
+        }
+        return Ok(TransactionPage {
+            total_count: all.len(),
+            uncategorized_count: all.iter().filter(|t| t.category_id.is_none()).count(),
+            totals,
+            rows: all.into_iter().skip(offset).take(limit).collect(),
+            offset,
+            limit,
+        });
+    }
+
+    let (conditions, values) = filter_conditions(filter);
+    let filtered = where_clause(&conditions);
+
+    let (total_count, uncategorized_count): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(category_id IS NULL), 0) FROM transactions{filtered}"
+        ),
+        params_from_iter(values.iter()),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    // The totals cover every matching row, under the posted rule, summed as
+    // decimals from borrowed values for the same reason as balances.
+    let mut totals = PostedTotals::default();
+    {
+        let mut posted = conditions.clone();
+        posted.push(POSTED_SQL.to_string());
+        posted.push("transaction_type IN ('income', 'expense')".to_string());
+        let mut stmt = conn.prepare(&format!(
+            "SELECT transaction_type, amount FROM transactions{}",
+            where_clause(&posted)
+        ))?;
+        let mut rows = stmt.query(params_from_iter(values.iter()))?;
+        let (mut income, mut expenses) = (Decimal::ZERO, Decimal::ZERO);
+        while let Some(row) = rows.next()? {
+            let amount = parse_decimal(text(row, 1)?);
+            match text(row, 0)? {
+                "income" => income += amount,
+                _ => expenses += amount,
+            }
+        }
+        totals.add(Flow::Income(income));
+        totals.add(Flow::Expense(expenses));
+    }
+
+    let mut page_values = values;
+    page_values.push(SqlValue::Integer(limit as i64));
+    let limit_mark = page_values.len();
+    page_values.push(SqlValue::Integer(offset as i64));
+    let offset_mark = page_values.len();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TX_COLUMNS} FROM transactions{filtered} {PAGE_ORDER} LIMIT ?{limit_mark} OFFSET ?{offset_mark}"
+    ))?;
+    let rows = stmt
+        .query_map(params_from_iter(page_values), transaction_from_row)?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    Ok(TransactionPage {
+        rows,
+        total_count: total_count as usize,
+        uncategorized_count: uncategorized_count as usize,
+        totals,
+        offset,
+        limit,
+    })
+}
+
+/// Each day's posted spending per category between two dates, for the
+/// categories that have a budget.
+pub fn posted_spending_by_category_day(
+    conn: &Connection,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> DbResult<std::collections::HashMap<String, std::collections::BTreeMap<NaiveDate, Decimal>>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT category_id, date, amount FROM transactions
+         WHERE {POSTED_SQL} AND transaction_type = 'expense'
+           AND date >= ?1 AND date <= ?2
+           AND category_id IN (SELECT category_id FROM budgets WHERE is_active = 1)"
+    ))?;
+    let mut rows = stmt.query(params![
+        start.format("%Y-%m-%d").to_string(),
+        end.format("%Y-%m-%d").to_string()
+    ])?;
+    let mut spending: std::collections::HashMap<String, std::collections::BTreeMap<NaiveDate, Decimal>> =
+        std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        let category = text(row, 0)?;
+        let day = parse_date(text(row, 1)?);
+        let amount = parse_decimal(text(row, 2)?);
+        let days = match spending.get_mut(category) {
+            Some(days) => days,
+            None => spending.entry(category.to_string()).or_default(),
+        };
+        *days.entry(day).or_insert(Decimal::ZERO) += amount;
+    }
+    Ok(spending)
+}
+
+/// Save an edit to a transaction, and keep what depends on it consistent.
+///
+/// The parts of a split take their parent's account, date and status — a
+/// part of a voided purchase is void too — and the two sides of a transfer
+/// keep the same amount and date, or money would appear or vanish between
+/// them. `is_split` and the direction of a transfer are left alone: those
+/// belong to the split and transfer commands.
 pub fn update_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
     conn.execute(
         "UPDATE transactions SET account_id = ?1, transaction_type = ?2, amount = ?3, date = ?4, description = ?5,
-         category_id = ?6, payee = ?7, notes = ?8, status = ?9, is_split = ?10, updated_at = ?11 WHERE id = ?12",
+         category_id = ?6, payee = ?7, notes = ?8, status = ?9, updated_at = ?10 WHERE id = ?11",
         params![
             tx.account_id,
             tx.transaction_type.as_str(),
@@ -577,17 +763,129 @@ pub fn update_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
             tx.payee,
             tx.notes,
             tx.status.as_str(),
-            tx.is_split as i32,
             Utc::now().to_rfc3339(),
             tx.id,
         ],
     )?;
+    let date = tx.date.format("%Y-%m-%d").to_string();
+    if tx.is_split {
+        conn.execute(
+            "UPDATE transactions SET account_id = ?1, date = ?2, status = ?3, updated_at = ?4
+             WHERE parent_transaction_id = ?5
+               AND (account_id <> ?1 OR date <> ?2 OR status <> ?3)",
+            params![tx.account_id, date, tx.status.as_str(), Utc::now().to_rfc3339(), tx.id],
+        )?;
+    }
+    if let Some(pair_id) = &tx.transfer_pair_id {
+        conn.execute(
+            "UPDATE transactions SET amount = ?1, date = ?2, updated_at = ?3
+             WHERE transfer_pair_id = ?4 AND id <> ?5 AND (amount <> ?1 OR date <> ?2)",
+            params![tx.amount.to_string(), date, Utc::now().to_rfc3339(), pair_id, tx.id],
+        )?;
+    }
     Ok(())
 }
 
 pub fn delete_transaction(conn: &Connection, id: &str) -> DbResult<()> {
     conn.execute("DELETE FROM transactions WHERE id = ?1", [id])?;
     Ok(())
+}
+
+// ------------------------------------------------------------------ splits
+
+/// The parts a transaction has been split into, in the order they were made.
+pub fn get_split_parts(conn: &Connection, parent_id: &str) -> DbResult<Vec<Transaction>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TX_COLUMNS} FROM transactions WHERE parent_transaction_id = ?1 ORDER BY created_at, id"
+    ))?;
+    let parts = stmt
+        .query_map([parent_id], transaction_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(parts)
+}
+
+/// Split a transaction into parts, or replace the parts it already has.
+///
+/// The caller runs this inside `all_or_nothing`: marking the parent and
+/// writing every part are one change, and a failure part-way must leave the
+/// transaction exactly as it was rather than half split.
+pub fn save_split(conn: &Connection, request: &SplitRequest) -> DbResult<SplitResult> {
+    let parent = get_transaction(conn, &request.parent_transaction_id)
+        .map_err(|_| DatabaseError::InvalidData("That transaction has been deleted.".into()))?;
+    if parent.parent_transaction_id.is_some() {
+        return Err(DatabaseError::InvalidData(
+            "A part of a split cannot itself be split. Edit the split it belongs to instead.".into(),
+        ));
+    }
+    if parent.transaction_type == TransactionType::Transfer {
+        return Err(DatabaseError::InvalidData(
+            "A transfer cannot be split. Split the income or expense it pays for instead.".into(),
+        ));
+    }
+    if request.parts.len() < 2 {
+        return Err(DatabaseError::InvalidData("A split needs at least two parts.".into()));
+    }
+    if request.parts.iter().any(|p| p.amount <= Decimal::ZERO) {
+        return Err(DatabaseError::InvalidData(
+            "Every part of a split needs an amount more than zero.".into(),
+        ));
+    }
+    let allocated: Decimal = request.parts.iter().map(|p| p.amount).sum();
+    if allocated != parent.amount {
+        return Err(DatabaseError::InvalidData(format!(
+            "The parts add up to {allocated}, but the transaction is for {}. They must match exactly.",
+            parent.amount
+        )));
+    }
+
+    conn.execute(
+        "DELETE FROM transactions WHERE parent_transaction_id = ?1",
+        [&parent.id],
+    )?;
+    conn.execute(
+        "UPDATE transactions SET is_split = 1, updated_at = ?1 WHERE id = ?2",
+        params![Utc::now().to_rfc3339(), parent.id],
+    )?;
+
+    for part in &request.parts {
+        let mut child = Transaction::new(
+            parent.account_id.clone(),
+            parent.transaction_type.clone(),
+            part.amount,
+            parent.date,
+            part
+                .description
+                .clone()
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| parent.description.clone()),
+        );
+        child.category_id = part.category_id.clone().filter(|c| !c.is_empty());
+        child.payee = parent.payee.clone();
+        child.status = parent.status.clone();
+        child.parent_transaction_id = Some(parent.id.clone());
+        create_transaction(conn, &child)?;
+    }
+
+    Ok(SplitResult {
+        parent: get_transaction(conn, &parent.id)?,
+        parts: get_split_parts(conn, &parent.id)?,
+    })
+}
+
+/// Undo a split: remove its parts and let the parent count again. Run inside
+/// `all_or_nothing`, for the same reason as `save_split`.
+pub fn remove_split(conn: &Connection, parent_id: &str) -> DbResult<Transaction> {
+    get_transaction(conn, parent_id)
+        .map_err(|_| DatabaseError::InvalidData("That transaction has been deleted.".into()))?;
+    conn.execute(
+        "DELETE FROM transactions WHERE parent_transaction_id = ?1",
+        [parent_id],
+    )?;
+    conn.execute(
+        "UPDATE transactions SET is_split = 0, updated_at = ?1 WHERE id = ?2",
+        params![Utc::now().to_rfc3339(), parent_id],
+    )?;
+    get_transaction(conn, parent_id)
 }
 
 pub fn check_duplicate_transaction(conn: &Connection, imported_id: &str) -> DbResult<bool> {
