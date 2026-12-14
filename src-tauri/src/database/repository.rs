@@ -72,6 +72,7 @@ fn transaction_from_row(row: &Row) -> rusqlite::Result<Transaction> {
             .map(|s| parse_datetime(&s))
             .unwrap_or_else(Utc::now),
         row_version: row.get(18)?,
+        provider_transaction_id: row.get(19)?,
     })
 }
 
@@ -382,8 +383,9 @@ pub fn delete_account(conn: &Connection, id: &str) -> DbResult<()> {
 pub fn create_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
     conn.execute(
         "INSERT INTO transactions (id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
-         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id, imported_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id, imported_id, created_at, updated_at,
+         provider_transaction_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             tx.id,
             tx.account_id,
@@ -403,6 +405,7 @@ pub fn create_transaction(conn: &Connection, tx: &Transaction) -> DbResult<()> {
             tx.imported_id,
             tx.created_at.to_rfc3339(),
             tx.updated_at.to_rfc3339(),
+            tx.provider_transaction_id,
         ],
     )?;
     Ok(())
@@ -413,7 +416,7 @@ pub fn get_transfer_pair(conn: &Connection, transfer_pair_id: &str, exclude_id: 
     conn.query_row(
         "SELECT id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
          status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
-         imported_id, created_at, updated_at, row_version
+         imported_id, created_at, updated_at, row_version, provider_transaction_id
          FROM transactions WHERE transfer_pair_id = ?1 AND id != ?2",
         params![transfer_pair_id, exclude_id],
         transaction_from_row,
@@ -471,7 +474,7 @@ pub fn get_transaction(conn: &Connection, id: &str) -> DbResult<Transaction> {
     conn.query_row(
         "SELECT id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
          status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
-         imported_id, created_at, updated_at, row_version
+         imported_id, created_at, updated_at, row_version, provider_transaction_id
          FROM transactions WHERE id = ?1",
         [id],
         transaction_from_row,
@@ -486,7 +489,7 @@ pub fn get_transactions(
     // Build dynamic SQL query with WHERE clauses for efficiency
     let base_sql = "SELECT id, account_id, transaction_type, amount, date, description, category_id, payee, notes,
          status, is_split, parent_transaction_id, recurring_id, transfer_account_id, transfer_pair_id,
-         imported_id, created_at, updated_at, row_version
+         imported_id, created_at, updated_at, row_version, provider_transaction_id
          FROM transactions";
 
     let mut conditions: Vec<String> = Vec::new();

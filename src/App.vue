@@ -5,6 +5,7 @@ import UserAgreementModal from './components/UserAgreementModal.vue';
 import { navItems } from './navigation';
 import { useMultiUserStore } from './stores/multiuser';
 import * as api from './services/api';
+import { useBackgroundChecks } from './composables/useBackgroundChecks';
 
 const route = useRoute();
 const router = useRouter();
@@ -115,6 +116,7 @@ onBeforeUnmount(() => {
 const sidebarOpen = ref(true);
 const showAgreement = ref(false);
 const appReady = ref(false);
+useBackgroundChecks(appReady); // SimpleFIN auto-sync and bill reminders
 
 const CURRENT_AGREEMENT_VERSION = '1.1';
 

@@ -5,6 +5,7 @@ pub mod importer;
 pub mod notifications;
 pub mod recurring_detector;
 pub mod reports;
+pub mod simplefin;
 
 pub use backup::*;
 pub use categorizer::*;

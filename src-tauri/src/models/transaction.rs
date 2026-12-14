@@ -80,6 +80,11 @@ pub struct Transaction {
     /// the same transfer_pair_id so deleting/editing one can update the other.
     pub transfer_pair_id: Option<String>,
     pub imported_id: Option<String>,
+    /// The bank's own ID for this transaction, set by bank sync and unique
+    /// within the account. Defaulted so backups written before it existed
+    /// still restore.
+    #[serde(default)]
+    pub provider_transaction_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Which version of the row this is, read from the database and moved on
@@ -116,6 +121,7 @@ impl Transaction {
             transfer_account_id: None,
             transfer_pair_id: None,
             imported_id: None,
+            provider_transaction_id: None,
             created_at: now,
             updated_at: now,
             row_version: super::first_row_version(),
