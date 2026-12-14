@@ -101,11 +101,12 @@ It works the way a household actually does, not just "two people can open the fi
 
 indiBudget has no account to create and no server of ours for your information to pass through. Nothing is ever sent to us or to anyone else. With sharing switched off, which is how it starts, your budget never leaves the computer it's on. With sharing on, it travels only between your own computers, over your own network, encrypted.
 
-If you'd like a lock on it too, turn on **AES-256-GCM encryption** for the data on disk, protected by a password run through Argon2id. Take a full backup whenever you like, and indiBudget will remind you if it's been a while.
+If you'd like a lock on it too, turn on **encryption**: the whole budget file and its journal are encrypted with SQLCipher (AES-256), using a key made from your password by Argon2id. The password is never stored, and an encrypted budget opens on an unlock screen. Take a full backup whenever you like — give it a password and the file is encrypted with AES-256-GCM — and indiBudget will remind you if it's been a while.
 
 We've spent a lot of our time on the details that decide whether you trust software with your money:
 
-- **Money adds up exactly.** Amounts are handled as exact decimals from end to end, so a cent never goes missing to rounding.
+- **Money adds up exactly.** Amounts are handled as exact decimals from end to end, so a cent never goes missing to rounding. A split purchase counts once, a voided one not at all, and every screen — balances, budgets, reports — follows the same rule.
+- **A restore is all or nothing.** It checks the whole backup first, shows you what will happen, and either restores everything or changes nothing.
 - **Dates mean the day they say.** A bill due on the 20th shows on the 20th, wherever in the world you are.
 - **Your budget file is always complete.** It's brought fully up to date after every change, so a copy taken by hand has everything in it.
 - **It warns you about risky places.** If your budget ends up on a network drive or inside a Dropbox, OneDrive, or iCloud folder, indiBudget tells you. Those are exactly the places database files get corrupted, and it tells you how to move it somewhere safe. To share between computers, use hosting, which is the thing that actually works.
@@ -121,13 +122,19 @@ Version 1.0 went out quietly, without an announcement. If you've been running it
 
 - **Sharing a budget across computers**, with everything above: pairing, finding the host automatically, per-person logins and access, the People screen, named edit protection, live updates, the connection bar, and maintenance mode.
 - **Editing scheduled transactions in place**, from the Recurring page or straight from the calendar, instead of deleting and recreating them.
+- **Real encryption.** We owe 1.0 users a straight answer here: its encryption setting saved your password but did not encrypt the budget file. 1.1 encrypts the whole file with SQLCipher. If you turned encryption on in 1.0, your budget is encrypted, with the same password, the first time you unlock it after upgrading.
+- **Backups you can trust.** Backups now include closed accounts and everything else that refers to them, can be protected with a password, and restore all or nothing — with a preview first and the real counts afterwards. A 1.0 restore could double an account's balance; that's fixed.
+- **Money that adds up everywhere.** Split purchases no longer count twice in reports, voided transactions no longer count in balances, cash flow starts from the right balance, budget rollover actually rolls over, and transfers and splits are saved in one step so they can't be left half-done.
+- **SimpleFIN, tightened.** Your SimpleFIN access is kept in your system's keychain, two identical purchases are no longer folded into one, look-alikes of transactions you entered yourself are held for your review, and automatic sync and bill reminders now actually run on schedule.
+- **Large budgets load.** The Transactions list loads a page at a time, so even years of history opens quickly — including over sharing.
 - **Fixes**, including:
   - saving an account no longer shifts its balance
   - a goal contribution now adds to what's saved instead of replacing it
   - dates no longer show a day early in the Americas
   - monthly bills on the 29th to 31st no longer drift
 - **The risky-location warning**, **one window at a time**, and **a complete budget file** after every change.
-- **Security:** encrypted, identity-pinned connections for sharing, the pairing key kept in your system's keychain, sign-in throttling, and every known vulnerability in third-party packages resolved.
+- **Security:** encrypted, identity-pinned connections for sharing, the pairing key kept in your system's keychain, sign-in throttling, narrower permissions for the app window, and every known vulnerability in third-party packages resolved.
+- **"Are you sure?" means it.** Confirmation prompts — removing a person, forgetting a host, disconnecting SimpleFIN — went ahead whatever you clicked. They now wait for your answer.
 
 The full list is in the [changelog](https://github.com/mattmilano/indiBudget/blob/v1.1.0/CHANGELOG.md).
 

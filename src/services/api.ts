@@ -47,6 +47,7 @@ import type {
   SimpleFINSyncReport,
   SimpleFINReviewItem,
   SplitResult,
+  PayeeSummary,
   TransactionPage,
 } from '../types';
 
@@ -101,6 +102,9 @@ export const getTransactions = (filter: TransactionFilter = {}) =>
   invoke<Transaction[]>('get_transactions', { filter });
 
 export const getTransaction = (id: string) => invoke<Transaction>('get_transaction', { id });
+
+/** Every payee with its totals, summed where the budget is kept. */
+export const getPayeeSummaries = () => invoke<PayeeSummary[]>('get_payee_summaries');
 
 /**
  * One page of the rows matching `filter`, newest first, with the count and

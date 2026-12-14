@@ -53,9 +53,39 @@ across the home network — no cloud service is involved at any point.
   than deleting and recreating them
 - An MIT `LICENSE` file, and a user agreement that covers only the distributed
   application, not the source code
+- **Real encryption of the budget file** with SQLCipher (AES-256, every page
+  authenticated), covering the database and its journal, with the key derived
+  from your password by Argon2id. An encrypted budget opens on an unlock
+  screen; Lock Now closes it and clears it from the window. Turning
+  encryption on or off rewrites the file safely and survives interruption
+- **Password-protected backups**, encrypted with AES-256-GCM
+- **A restore preview** saying whether a backup will make an exact copy or add
+  only what is missing, with real counts, before anything changes
+- **SimpleFIN review**: a bank transaction that looks like one you entered
+  yourself is held for you to import or skip, and your choice is remembered
 
 ### Changed
 
+- Backups now include closed and inactive records, goal contributions,
+  cancelled subscriptions and whether each rule was yours, and deliberately
+  leave out settings, people, paired computers, the SimpleFIN connection and
+  the encryption setup. The backup format is 2.0; 1.0 files still restore
+- A restore is all or nothing: if any record in the file does not fit,
+  nothing is restored and the record is named
+- SimpleFIN connects with a setup token, and the access link it gives is kept
+  in the operating system's keychain. Requests are made by the app itself
+- The Transactions list loads a page at a time, with totals for everything
+  matching, and the Payees screen gets its totals already added up, so very
+  large budgets load — including over sharing, where a full list could exceed
+  the size limit for one message
+- Every screen showing budget data refreshes when another computer changes
+  something, without disturbing a form being filled in
+- Editing one side of a transfer now updates the other side too, and changing
+  a split purchase's account, date or status changes its parts with it
+- PDF export loads its library only when used, so the Reports screen opens
+  faster
+- Building indiBudget now needs Perl (Strawberry Perl on Windows), because the
+  OpenSSL used by SQLCipher is compiled from source
 - A dismissable warning when the database is on a network drive or inside a
   folder a sync service (Dropbox, OneDrive, iCloud Drive and others) keeps in
   step, where it could be corrupted. `INDIBUDGET_DATA_DIR` points indiBudget
@@ -81,9 +111,47 @@ across the home network — no cloud service is involved at any point.
   Greenwich, including all of the Americas
 - A monthly bill set up on the 29th, 30th or 31st no longer drifts to an
   earlier day after a short month
+- Restoring a backup could double a balance: an account with a $0 opening
+  balance was given its current balance as the opening balance, and then had
+  its transactions added again
+- Restoring could fail part-way, leaving some records added, while reporting
+  the backup file's counts as if everything had worked. Transactions in closed
+  accounts, and split parts listed before their purchase, did not restore
+- Reports and the Transactions totals counted a split purchase twice, as the
+  whole and as its parts; balances counted voided transactions. One rule now
+  decides what counts everywhere
+- Cash flow started from today's balance rather than the balance at the start
+  of the period, and its income breakdown showed expenses
+- A transfer or a split could be left half-saved if something failed partway,
+  and transfers decided their direction by reading their description, so
+  editing it could change both balances. Each is now saved in one step, and a
+  transfer's direction is stored
+- Two people saving the same record at the same moment could both succeed,
+  one silently overwriting the other
+- SimpleFIN folded two identical purchases on the same day into one
+- Budget rollover was shown as an option but never carried anything over
+- Automatic SimpleFIN sync and bill reminders were saved in Settings but never
+  ran
+- "Are you sure?" prompts went ahead whatever was clicked, including removing
+  a person, forgetting a host and disconnecting SimpleFIN
+- Net worth's 7- and 30-day changes could compare against the wrong day
+- After someone's access was narrowed, screens could keep showing data they
+  were no longer allowed to see until the app restarted; net-worth history
+  mixed snapshots from different budgets
 
 ### Security
 
+- **Encryption in 1.0.0 did not encrypt the budget.** Turning it on saved a
+  password check but left the database, its journal and every backup readable.
+  1.1.0 encrypts the budget file for real (see Added). A budget that had
+  encryption turned on in an earlier version is encrypted, with the same
+  password, the first time it is unlocked after upgrading
+- Backups exported without a password are labelled as readable by anyone who
+  has the file
+- The window's permissions are narrowed to what it uses: no direct file
+  access, no network access beyond the app itself, and external links only to
+  SimpleFIN and the project's GitHub page. Inline scripts are no longer
+  allowed by the content security policy
 - Sharing traffic is encrypted in transit, and each computer refuses to connect
   if the host's identity ever changes
 - The key that proves a computer was paired is kept in the operating system's
@@ -130,8 +198,9 @@ was not recorded.
   import history, and optional **SimpleFIN** bank sync
 - **Payee analytics**, native bill **notifications**, full JSON **backup and
   restore** with reminders, and light, dark and system **themes**
-- Optional **AES-256-GCM encryption** of data at rest, with Argon2id key
-  derivation
+- An encryption setting with an Argon2id-protected password. As a 1.1.0
+  review found, it did not actually encrypt the budget file or backups — see
+  1.1.0's Security notes
 - Balances derived from the opening balance plus every transaction, rather
   than stored and updated, so a balance cannot drift out of step, and money
   handled with exact decimal arithmetic end to end

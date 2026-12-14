@@ -73,7 +73,8 @@
 
 ## Bank Sync (SimpleFIN)
 - Optional integration with **SimpleFIN**, a privacy-focused bank aggregator
-- **Your bank credentials never touch indiBudget** — only a SimpleFIN access token
+- **Your bank credentials never touch indiBudget**, and the SimpleFIN access link is kept in your operating system's keychain; requests are made by the app itself, never by the window
+- **Duplicates recognised by the bank's own transaction ID**, so a repeated sync imports nothing twice and two identical purchases are both kept; look-alikes of transactions you entered yourself are held for you to review
 - Map bank accounts to indiBudget accounts, sync on demand or automatically (daily/weekly)
 - Duplicate-aware imports with progress reporting
 
@@ -97,14 +98,16 @@
 - **Local-first** — your data lives on hardware you own. There is no cloud account, no server of ours, and nothing is ever sent to us or to any third party.
 - With sharing switched off, which is the default, your data never leaves the computer it is on
 - With sharing switched on, it travels only between your own computers, over your own network, encrypted with TLS — still never to a cloud service
-- Optional **AES-256-GCM encryption** for data at rest
-- **Argon2id key derivation** (64 MB / 3 iterations / 256-bit) — resistant to brute-force attacks
+- Optional **encryption of the whole budget file** and its journal with SQLCipher (AES-256, every page authenticated), opening on an unlock screen; turning it on or off rewrites the file safely
+- **Argon2id key derivation** (64 MB / 3 iterations / 256-bit) — resistant to brute-force attacks; the password is never stored
+- **Lock** closes the budget and clears it from the window
 - Password strength enforcement, lock/unlock, and password change
 - **Path-traversal protection** on all file operations
 
 ## Backup & Restore
-- **Full JSON backup** of all your data with version checking
-- Safe restore that skips duplicates and reports real errors
+- **Complete backups**, including closed and inactive records, split purchases, goal contributions and cancelled subscriptions
+- **Password-protected backups** with AES-256-GCM; unprotected backups are clearly labelled as readable by anyone with the file
+- **All-or-nothing restore** with a preview first: an exact copy into an empty budget, or only what is missing into one with data, and real counts afterwards
 - **Backup reminders** to keep your data protected
 
 ## Notifications
@@ -123,7 +126,7 @@
 ### Technical Highlights
 - **Local-first architecture** — on-device SQLite, no cloud dependency
 - **Native desktop performance** via Rust + Tauri (small binary, low memory footprint)
-- **Bank-grade encryption** (AES-256-GCM + Argon2id) available out of the box
+- **Real encryption at rest** — SQLCipher (AES-256) for the budget file, AES-256-GCM for backups, keys from Argon2id
 - **Five-format import engine** with idempotent duplicate detection
 - **LAN sharing over TLS** with certificate pinning rather than a certificate authority, because a computer on a home network has no name a CA could vouch for
 - **Cross-platform:** Linux (AppImage, .deb, .rpm), with Windows and macOS support via Tauri

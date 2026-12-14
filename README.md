@@ -13,16 +13,22 @@ A personal budget application with calendar-focused expense tracking. Built with
 - **Savings Goals** - Set and track financial goals
 - **Reports & Charts** - Spending analysis, trends, and cash flow reports
 - **Balance Projections** - See projected balances based on upcoming transactions
-- **Data Security** - Local SQLite database with optional encryption
+- **Data Security** - Local SQLite database, optionally encrypted with SQLCipher, and password-protected backups
 
 ## Prerequisites
 
 - [Node.js](https://nodejs.org/) (v18 or later)
-- [Rust](https://rustup.rs/) (latest stable)
+- [Rust](https://rustup.rs/) (1.89 or later)
 - Platform-specific dependencies for Tauri:
   - **Linux**: `webkit2gtk`, `libappindicator`, `librsvg`
   - **macOS**: Xcode Command Line Tools
   - **Windows**: Microsoft Visual Studio C++ Build Tools
+- **Perl and `make`**, to build the OpenSSL that SQLCipher (the encrypted
+  database) uses. It is compiled from source, so no system OpenSSL is needed.
+  Linux and macOS already have both. On Windows, install
+  [Strawberry Perl](https://strawberryperl.com/); if the Perl that comes with
+  Git is found first, set `OPENSSL_SRC_PERL` to Strawberry Perl's `perl.exe`.
+  The first build takes a few minutes longer while OpenSSL compiles.
 
 ## Installation
 

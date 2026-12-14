@@ -183,6 +183,14 @@ fn h_get_transactions_page(ctx: &BoundaryCtx, args: Value) -> Result<Value, Boun
         .map_err(db_err)?)
 }
 
+/// Every payee with its totals. Summed here, so only a row per payee travels.
+fn h_get_payee_summaries(ctx: &BoundaryCtx, _args: Value) -> Result<Value, BoundaryError> {
+    ok(ctx
+        .db
+        .with_connection(|conn| repository::payee_summaries(conn))
+        .map_err(db_err)?)
+}
+
 fn h_get_transaction(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let args: ById = decode(args)?;
     ok(ctx
@@ -411,6 +419,11 @@ pub fn register(registry: &mut Registry) {
         "get_transactions_page",
         Required::read(Area::Money),
         h_get_transactions_page,
+    );
+    registry.register(
+        "get_payee_summaries",
+        Required::read(Area::Money),
+        h_get_payee_summaries,
     );
     registry.register("split_transaction", Required::write(Area::Money), h_split_transaction);
     registry.register("remove_split", Required::write(Area::Money), h_remove_split);

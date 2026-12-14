@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue';
-import { useTransactionsStore, useCategoriesStore } from '../stores';
+import { useCategoriesStore } from '../stores';
+import { guardSession } from '../stores/sessionGuard';
 import { localDate } from '../utils/dates';
+import { parseMoney, toNumber } from '../utils/money';
 import { useLiveRefresh } from '../composables/useLiveRefresh';
-import { isPosted } from '../utils/posted';
+import * as api from '../services/api';
+import type { PayeeSummary } from '../types';
 
-const transactionsStore = useTransactionsStore();
 const categoriesStore = useCategoriesStore();
 
 const searchQuery = ref('');
@@ -22,47 +24,23 @@ watch(searchQuery, (newVal) => {
   }, 200);
 }, { immediate: true });
 
-// Aggregate payee data from transactions
-const payeesData = computed(() => {
-  const payeeMap = new Map<string, {
-    name: string;
-    transactionCount: number;
-    totalSpent: number;
-    lastTransaction: string;
-    categories: Set<string>;
-    transactions: typeof transactionsStore.transactions;
-  }>();
-
-  for (const tx of transactionsStore.transactions) {
-    const payeeName = tx.payee || tx.description;
-    if (!payeeName) continue;
-
-    const existing = payeeMap.get(payeeName.toLowerCase()) || {
-      name: payeeName,
-      transactionCount: 0,
-      totalSpent: 0,
-      lastTransaction: tx.date,
-      categories: new Set<string>(),
-      transactions: [],
-    };
-
-    existing.transactionCount++;
-    if (tx.transaction_type === 'expense' && isPosted(tx)) {
-      existing.totalSpent += parseFloat(tx.amount) || 0;
-    }
-    if (tx.date > existing.lastTransaction) {
-      existing.lastTransaction = tx.date;
-    }
-    if (tx.category_id) {
-      existing.categories.add(tx.category_id);
-    }
-    existing.transactions.push(tx);
-
-    payeeMap.set(payeeName.toLowerCase(), existing);
-  }
-
-  return Array.from(payeeMap.values());
+// Totals per payee, added up on the computer holding the budget. Fetching
+// every transaction to add them up here failed on a large shared budget: the
+// list was bigger than one message between computers may be.
+const summaries = ref<PayeeSummary[]>([]);
+const session = guardSession(() => {
+  summaries.value = [];
 });
+
+const payeesData = computed(() =>
+  summaries.value.map((p) => ({
+    name: p.name,
+    transactionCount: p.transaction_count,
+    totalSpent: toNumber(parseMoney(p.total_spent)),
+    lastTransaction: p.last_date,
+    categories: new Set(p.category_ids),
+  }))
+);
 
 // Filter and sort payees
 const filteredPayees = computed(() => {
@@ -127,11 +105,19 @@ const toggleSort = (field: 'name' | 'count' | 'total') => {
   }
 };
 
+async function loadSummaries() {
+  const epoch = session.epoch();
+  try {
+    const rows = await api.getPayeeSummaries();
+    if (session.isCurrent(epoch)) summaries.value = rows;
+  } catch {
+    // Refused (no access to Money, say): show nothing rather than old totals.
+    if (session.isCurrent(epoch)) summaries.value = [];
+  }
+}
+
 async function load() {
-  await Promise.all([
-    transactionsStore.fetchTransactions({}),
-    categoriesStore.fetchCategories(),
-  ]);
+  await Promise.all([loadSummaries(), categoriesStore.fetchCategories()]);
 }
 onMounted(load);
 useLiveRefresh(load);

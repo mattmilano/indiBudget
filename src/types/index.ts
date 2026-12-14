@@ -609,3 +609,13 @@ export interface SimpleFINSyncReport {
   errors: string[];
 }
 
+/** One payee's totals, from `get_payee_summaries`. */
+export interface PayeeSummary {
+  /** As most recently written. */
+  name: string;
+  transaction_count: number;
+  /** Expenses only, as a decimal string. */
+  total_spent: string;
+  last_date: string;
+  category_ids: string[];
+}

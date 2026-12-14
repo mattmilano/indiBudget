@@ -424,19 +424,23 @@ import Icon from '@components/Icon.astro';
         <h3>How It Works</h3>
         <ol>
           <li>Sign up at <a href="https://www.simplefin.org">SimpleFIN</a> and connect your banks there</li>
-          <li>Get an access URL from SimpleFIN</li>
-          <li>Paste the URL into indiBudget (Settings &rarr; SimpleFIN)</li>
+          <li>Create a setup token in your SimpleFIN Bridge account</li>
+          <li>Paste the setup token into indiBudget (Settings &rarr; Bank Sync)</li>
           <li>Map your SimpleFIN accounts to indiBudget accounts</li>
           <li>Sync transactions on demand or automatically</li>
         </ol>
         <h3>Privacy</h3>
-        <p><strong>Your bank credentials never touch indiBudget.</strong> SimpleFIN handles authentication with your bank — indiBudget only receives transaction data via an access token.</p>
+        <p><strong>Your bank credentials never touch indiBudget.</strong> SimpleFIN handles authentication with your bank — indiBudget only receives transaction data.</p>
+        <p>The setup token is exchanged once for an access link, which indiBudget keeps in your operating system's keychain (Keychain on macOS, Credential Manager on Windows, the keyring on Linux). On a computer without a keychain it is kept in the budget file instead, and Settings says so. Requests to SimpleFIN are made by indiBudget itself, so the access link is never handed to the window. <strong>Disconnect</strong> removes it everywhere.</p>
         <h3>Sync Options</h3>
         <ul>
           <li><strong>Manual Sync</strong> — Click to sync when you want</li>
-          <li><strong>Automatic Sync</strong> — Daily or weekly background sync</li>
+          <li><strong>Automatic Sync</strong> — Daily or weekly, checked when indiBudget opens and every hour while it runs. A sync that fails because you are offline is tried again later and does not count as done.</li>
         </ul>
-        <p>Duplicate detection ensures transactions aren't imported twice.</p>
+        <h3>Duplicates and Review</h3>
+        <p>Each transaction is recognised by the ID your bank gives it, so syncing the same days again never imports anything twice — and two genuinely identical purchases, such as two coffees on the same day, are both kept.</p>
+        <p>When a transaction from the bank looks like one you entered yourself — same account, date, amount and description — indiBudget does not guess. It holds it under <strong>Needs Review</strong> in <strong>Settings &rarr; Bank Sync</strong>, where you choose <strong>Import</strong> or <strong>Skip</strong>, and remembers your choice.</p>
+        <p>Automatic sync runs only on the computer that keeps the budget. While connected to someone else's budget, sync from the host.</p>
         <p class="doc-back"><a href="#top">Back to top</a></p>
       </article>
 
@@ -574,14 +578,22 @@ import Icon from '@components/Icon.astro';
         <h2>16. Backup &amp; Restore</h2>
         <p>Protect your data from the <strong>Settings</strong> page.</p>
         <h3>Creating a Backup</h3>
-        <p>Click <strong>Export Backup</strong> to save a complete JSON backup of all your data: accounts, transactions, categories, budgets, goals, recurring transactions, and category rules.</p>
+        <p>In <strong>Settings &rarr; Data Management</strong>, click <strong>Export</strong> to save a complete backup of your budget: accounts, transactions (including split purchases and both sides of transfers), categories, budgets, recurring transactions, goals and their contributions, category rules, and cancelled subscriptions — including anything you have closed or switched off.</p>
+        <p>A backup deliberately leaves out things that belong to this computer or to sharing, so restoring one can never change who has access: your settings, the SimpleFIN connection, people and their logins, paired computers, and the encryption setup.</p>
+        <h3>Protecting a Backup with a Password</h3>
+        <p>Give a password when exporting and the backup file is encrypted with AES-256-GCM, using a key derived from that password with Argon2id. Anyone with the file but not the password can read nothing, and a file that has been altered is refused.</p>
+        <p><strong>A backup exported without a password is readable by anyone who has the file.</strong> It contains every transaction in plain text, so keep it somewhere private — or give it a password.</p>
+        <p>The backup password is separate from your encryption password. Keep it somewhere safe: there is no way to open a protected backup without it.</p>
         <h3>Restoring from Backup</h3>
         <ol>
-          <li>Click <strong>Restore from Backup</strong></li>
-          <li>Select a backup JSON file</li>
-          <li>Data is validated and imported</li>
-          <li>Duplicates are automatically skipped</li>
+          <li>In <strong>Settings &rarr; Data Management</strong>, click <strong>Import</strong> and choose a backup file</li>
+          <li>Enter its password, if it has one</li>
+          <li>indiBudget checks the whole file first and shows what will happen — before anything is changed</li>
+          <li>Confirm to restore</li>
         </ol>
+        <p>Restoring into an empty budget makes an exact copy. Restoring into a budget that already has data adds only what it is missing and changes nothing already there; records it already has are counted as skipped.</p>
+        <p>A restore is all or nothing. If anything in the file does not fit — a transaction pointing at an account the file does not include, say — nothing is restored, and indiBudget names the record so you know what is wrong. The counts shown afterwards are what was actually restored, not what the file claimed.</p>
+        <p>Backups from earlier versions of indiBudget still restore.</p>
         <h3>Backup Reminders</h3>
         <p>Enable backup reminders to get notified when it's been too long since your last backup.</p>
         <p class="doc-back"><a href="#top">Back to top</a></p>
@@ -596,17 +608,20 @@ import Icon from '@components/Icon.astro';
         <h3>Local-First Privacy</h3>
         <p>Your data stays on hardware you own. indiBudget has no cloud account and no server of ours that your information passes through — nothing is ever sent to us or to any third party.</p>
         <p>With sharing switched off, which is how indiBudget starts, your data never leaves the computer it is stored on. With sharing switched on it travels between your own computers over your own network, encrypted in transit, and no further. The one exception either way is SimpleFIN, if you choose to enable bank sync.</p>
-        <h3>Data Encryption</h3>
-        <p>Enable optional AES-256-GCM encryption to protect your database at rest. When enabled:</p>
+        <h3>Encrypting Your Budget</h3>
+        <p>Turn on encryption in <strong>Settings &rarr; Security</strong> and the whole budget file — and the journal SQLite keeps beside it — is encrypted with AES-256 using SQLCipher, with every page checked so tampering is detected. The key comes from your password through Argon2id (64 MB of memory, 3 iterations), which makes guessing passwords slow and expensive.</p>
         <ul>
-          <li>Data is encrypted using a password you provide</li>
-          <li>Key derivation uses Argon2id (64 MB memory, 3 iterations, 256-bit output)</li>
-          <li>Resistant to brute-force attacks</li>
+          <li>Your password is never stored. Without it, nobody — including the people who make indiBudget — can open the budget.</li>
+          <li>An encrypted budget opens on an unlock screen. Nothing is shown or read until the right password is given.</li>
+          <li><strong>Lock Now</strong> closes the budget and clears everything from the window. If you are hosting, other computers are disconnected first; if you are connected to someone else's budget, you are signed out.</li>
+          <li>Turning encryption on or off rewrites the budget file safely: the new file is checked before the old one is removed, so an interruption — a crash, a power cut — never loses your budget. Stop hosting first.</li>
+          <li>Backups are separate files. Give a backup its own password to encrypt it (see <a href="#backup">Backup &amp; Restore</a>).</li>
         </ul>
+        <p><strong>If you turned on encryption in indiBudget 1.1.0 or earlier:</strong> those versions saved your password but did not actually encrypt the budget file. The first time you unlock after upgrading, indiBudget encrypts it with the same password and tells you it has done so.</p>
         <h3>Password Requirements</h3>
         <p>Strong passwords are enforced — minimum length and complexity requirements help protect your data.</p>
         <h3>Changing Your Password</h3>
-        <p>You can change your encryption password at any time. The database is re-encrypted with the new key.</p>
+        <p>You can change your encryption password at any time. The budget file is re-encrypted with the new key, in a way that survives an interruption partway through.</p>
         <h3>Path Traversal Protection</h3>
         <p>All file operations are validated to prevent unauthorized access to files outside the expected directories.</p>
         <p class="doc-back"><a href="#top">Back to top</a></p>
@@ -632,19 +647,22 @@ import Icon from '@components/Icon.astro';
         </ul>
         <h3>SimpleFIN</h3>
         <ul>
-          <li>Configure access URL</li>
+          <li>Connect with a setup token</li>
           <li>Map accounts</li>
           <li>Set sync frequency</li>
+          <li>Review transactions that need a decision</li>
         </ul>
         <h3>Backup &amp; Restore</h3>
         <ul>
-          <li>Export and import backups</li>
+          <li>Export backups, with or without a password</li>
+          <li>Restore a backup, with a preview of what will change</li>
           <li>Configure backup reminders</li>
         </ul>
         <h3>Security</h3>
         <ul>
-          <li>Enable/disable encryption</li>
+          <li>Turn encryption on or off</li>
           <li>Change encryption password</li>
+          <li>Lock indiBudget</li>
         </ul>
         <p class="doc-back"><a href="#top">Back to top</a></p>
       </article>
@@ -712,7 +730,7 @@ import Icon from '@components/Icon.astro';
         <p>This usually means you've already imported this file. If you're sure transactions are new, check that the date format mapping is correct — incorrect date parsing can cause false duplicate matches.</p>
 
         <h3>SimpleFIN sync fails</h3>
-        <p>Verify your access URL is correct. Access URLs expire — you may need to generate a new one from SimpleFIN. Check that your SimpleFIN subscription is active.</p>
+        <p>Check that your SimpleFIN subscription is active and that you are online; a sync that fails is tried again later on its own. If SimpleFIN says the access is no longer valid, choose <strong>Disconnect</strong>, create a new setup token in your SimpleFIN Bridge account, and connect again.</p>
 
         <h3>Another computer cannot reach the host</h3>
         <p>Check in order:</p>
@@ -765,12 +783,20 @@ import Icon from '@components/Icon.astro';
         <pre><code>WEBKIT_DISABLE_DMABUF_RENDERER=1 indi-budget</code></pre>
 
         <h3>Forgot encryption password</h3>
-        <p>There is no password recovery mechanism. If you forget your encryption password, you must delete the database and start fresh (or restore from an unencrypted backup).</p>
+        <p>There is no way to recover an encrypted budget without its password — that is what makes the encryption real. If you have a backup, you can start again from it:</p>
+        <ol>
+          <li>Close indiBudget.</li>
+          <li>Move <code>indibudget.db</code> and <code>encryption.json</code> out of the indiBudget folder into another folder. Keep them, in case the password comes back to you.</li>
+          <li>Open indiBudget. It starts a new, empty budget.</li>
+          <li>Restore your backup with <strong>Import</strong> in <strong>Settings &rarr; Data Management</strong>.</li>
+        </ol>
+        <p>The indiBudget folder is:</p>
         <ul>
-          <li><strong>Linux:</strong> <code>rm ~/.local/share/indibudget/indibudget.db</code></li>
-          <li><strong>macOS:</strong> <code>rm ~/Library/Application\ Support/indibudget/indibudget.db</code></li>
-          <li><strong>Windows:</strong> Delete <code>%APPDATA%\indibudget\indibudget.db</code></li>
+          <li><strong>Linux:</strong> <code>~/.local/share/indibudget/</code></li>
+          <li><strong>macOS:</strong> <code>~/Library/Application Support/indibudget/</code></li>
+          <li><strong>Windows:</strong> <code>%APPDATA%\indibudget\</code></li>
         </ul>
+        <p>The unlock screen shows the exact location under <strong>Forgotten your password?</strong></p>
 
         <h3>Need More Help?</h3>
         <p>Visit our <a href="https://github.com/mattmilano/indiBudget/issues">GitHub Issues</a> page to report bugs or request features.</p>

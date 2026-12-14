@@ -2,7 +2,7 @@
 import { ref, onMounted, nextTick, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { open } from '@tauri-apps/plugin-dialog';
-import { useAccountsStore, useTransactionsStore } from '../stores';
+import { useAccountsStore } from '../stores';
 import * as api from '../services/api';
 import type { ImportMapping, RawTransaction, ImportResult } from '../types';
 import { format } from 'date-fns';
@@ -21,7 +21,6 @@ interface ImportHistoryEntry {
 
 const router = useRouter();
 const accountsStore = useAccountsStore();
-const transactionsStore = useTransactionsStore();
 
 const selectedFile = ref<string | null>(null);
 const selectedAccountId = ref('');
@@ -234,8 +233,6 @@ async function performImport() {
     // Add to import history
     addToHistory(importResult.value, selectedFile.value, selectedAccountId.value);
     step.value = 'result';
-    // Refresh the transactions store with no filter so all views see the imported data
-    await transactionsStore.fetchTransactions({});
   } catch (e) {
     console.error('Failed to import:', e);
     errorMessage.value = `Failed to import: ${e}`;

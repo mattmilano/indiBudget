@@ -629,6 +629,92 @@ pub fn get_posted_transactions(
 /// The filtering, counting and totals happen here so that only the page
 /// itself has to travel: a whole budget's rows can be larger than one
 /// message to another computer may be.
+/// One payee, summed over every transaction that counts.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct PayeeSummary {
+    /// As most recently written.
+    pub name: String,
+    pub transaction_count: usize,
+    /// Expenses only, as a decimal string.
+    pub total_spent: Decimal,
+    pub last_date: NaiveDate,
+    pub category_ids: Vec<String>,
+}
+
+/// Every payee with its totals, worked out here rather than in the window.
+///
+/// The Payees screen used to fetch the whole transaction list to add it up
+/// itself. On a large shared budget that list is bigger than one message to
+/// another computer may be, so the screen failed; the summary is a row per
+/// payee. A payee is the payee field, or the description when there is none,
+/// matched without regard to case. Only transactions that count are included
+/// (see `POSTED_SQL`): a split purchase once, a voided one not at all.
+pub fn payee_summaries(conn: &Connection) -> DbResult<Vec<PayeeSummary>> {
+    use std::collections::{BTreeSet, HashMap};
+
+    let sql = format!(
+        "SELECT payee, description, amount, transaction_type, date, category_id
+         FROM transactions WHERE {POSTED_SQL} ORDER BY date DESC, created_at DESC, id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: HashMap<String, (PayeeSummary, BTreeSet<String>)> = HashMap::new();
+    for row in rows {
+        let (payee, description, amount, kind, date, category_id) = row?;
+        let name = payee
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(description);
+        if name.trim().is_empty() {
+            continue;
+        }
+        let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+            .map_err(|e| DatabaseError::InvalidData(format!("A transaction has an unreadable date: {e}")))?;
+        let key = name.to_lowercase();
+        let entry = by_key.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            // Rows arrive newest first, so the first one names the payee and
+            // gives its last date.
+            (
+                PayeeSummary {
+                    name,
+                    transaction_count: 0,
+                    total_spent: Decimal::ZERO,
+                    last_date: date,
+                    category_ids: Vec::new(),
+                },
+                BTreeSet::new(),
+            )
+        });
+        entry.0.transaction_count += 1;
+        if kind == TransactionType::Expense.as_str() {
+            entry.0.total_spent += Decimal::from_str(&amount).unwrap_or(Decimal::ZERO);
+        }
+        if let Some(id) = category_id {
+            entry.1.insert(id);
+        }
+    }
+
+    Ok(order
+        .into_iter()
+        .filter_map(|key| by_key.remove(&key))
+        .map(|(mut summary, categories)| {
+            summary.category_ids = categories.into_iter().collect();
+            summary
+        })
+        .collect())
+}
+
 pub fn get_transactions_page(
     conn: &Connection,
     filter: &TransactionFilter,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
-import { useAccountsStore, useTransactionsStore } from '../stores';
+import { useAccountsStore } from '../stores';
 import type { Account, CreateAccountRequest, AccountType } from '../types';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import ReconciliationModal from '../components/ReconciliationModal.vue';
@@ -12,7 +12,6 @@ import { useLiveRefresh } from '../composables/useLiveRefresh';
 import { format } from 'date-fns';
 
 const accountsStore = useAccountsStore();
-const transactionsStore = useTransactionsStore();
 
 const showAddModal = ref(false);
 const showEditModal = ref(false);
@@ -285,8 +284,6 @@ async function executeTransfer() {
 
     // Refresh accounts to show updated balances (now derived from transactions)
     await accountsStore.fetchAccounts();
-    // Also refresh transactions store if we're tracking them
-    await transactionsStore.fetchTransactions();
 
     showTransferModal.value = false;
     alert(`Successfully transferred ${formatCurrency(amount, fromAccount?.currency || 'USD')} from ${fromAccount?.name} to ${toAccount?.name}.`);

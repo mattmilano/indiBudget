@@ -1,5 +1,15 @@
 # indiBudget 1.1.0 code review handoff
 
+> **Resolution (2026-12-14).** Every finding below, P0 to P2 including performance, was addressed on
+> branch `claude/fix-reports-view-import-GLkJ2` before 1.1.0's release, with regression tests for each
+> acceptance criterion: 389 Rust tests and 121 frontend tests pass, and the production build is clean.
+> Changes are listed under 1.1.0 in [CHANGELOG.md](../CHANGELOG.md). Two items need checking on real
+> computers, as this review also noted: desktop end-to-end use on Windows, macOS and Linux (file
+> pickers, imports, exports, PDF, links and notifications under the narrowed permissions), and backup
+> recovery and shared editing across two machines. SimpleFIN was tested against a local stand-in server,
+> not the live service. Beyond the review, the Payees screen now gets its totals from a summary
+> computed where the budget is kept, so no screen reads the whole transaction list any more.
+
 Reviewed [commit `31746e1`](https://github.com/mattmilano/indiBudget/commit/31746e1cef6d28707ea3c13d2a97db79b5575887) against the [feature list](https://github.com/mattmilano/indiBudget/blob/31746e1cef6d28707ea3c13d2a97db79b5575887/FEATURES.md). All findings below are open at that revision. The priorities are recommendations for maintainers.
 
 **Start with encryption and restore integrity.** People can reasonably believe that locking the app protects the database and that a successful restore preserves their balances. Neither assumption held up in this review. Correct the user-facing claims immediately and add regression tests before changing storage or migrating existing budgets.
