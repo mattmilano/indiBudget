@@ -2,6 +2,7 @@
 import { ref, onMounted, computed, watch } from 'vue';
 import { useTransactionsStore, useCategoriesStore } from '../stores';
 import { localDate } from '../utils/dates';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 
 const transactionsStore = useTransactionsStore();
 const categoriesStore = useCategoriesStore();
@@ -125,12 +126,14 @@ const toggleSort = (field: 'name' | 'count' | 'total') => {
   }
 };
 
-onMounted(async () => {
+async function load() {
   await Promise.all([
     transactionsStore.fetchTransactions({}),
     categoriesStore.fetchCategories(),
   ]);
-});
+}
+onMounted(load);
+useLiveRefresh(load);
 </script>
 
 <template>

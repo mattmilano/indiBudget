@@ -4,6 +4,7 @@ import { useAccountsStore, useTransactionsStore, useBudgetsStore, useCalendarSto
 import { format, startOfMonth, endOfMonth } from 'date-fns';
 import { useRouter } from 'vue-router';
 import { parseMoney, sumMoney, percentage, toNumber } from '../utils/money';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 
 const router = useRouter();
 const accountsStore = useAccountsStore();
@@ -18,8 +19,9 @@ const today = new Date();
 const monthStart = format(startOfMonth(today), 'yyyy-MM-dd');
 const monthEnd = format(endOfMonth(today), 'yyyy-MM-dd');
 
-onMounted(async () => {
-  loading.value = true;
+// The spinner is for the first read only; later re-reads replace the figures
+// in place rather than blanking the screen.
+async function load() {
   await Promise.all([
     accountsStore.fetchAccounts(),
     transactionsStore.fetchTransactions({ start_date: monthStart, end_date: monthEnd }),
@@ -28,7 +30,9 @@ onMounted(async () => {
     categoriesStore.fetchCategories(),
   ]);
   loading.value = false;
-});
+}
+onMounted(load);
+useLiveRefresh(load);
 
 const formatCurrency = (value: number | string) => {
   const num = toNumber(parseMoney(value));

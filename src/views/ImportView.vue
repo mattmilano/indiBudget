@@ -6,6 +6,7 @@ import { useAccountsStore, useTransactionsStore } from '../stores';
 import * as api from '../services/api';
 import type { ImportMapping, RawTransaction, ImportResult } from '../types';
 import { format } from 'date-fns';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 
 interface ImportHistoryEntry {
   id: string;
@@ -272,6 +273,8 @@ onMounted(() => {
   accountsStore.fetchAccounts();
   loadImportHistory();
 });
+// The account list follows the budget; the file and mapping chosen are left alone.
+useLiveRefresh(accountsStore.fetchAccounts, { busy: () => loading.value });
 </script>
 
 <template>

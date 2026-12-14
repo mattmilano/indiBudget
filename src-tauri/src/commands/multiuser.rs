@@ -239,6 +239,10 @@ pub struct HostingStatus {
     /// While connected: the hosting computer's name, or its address when the
     /// host did not say.
     pub connected_to: Option<String>,
+    /// While connected: the identity fingerprint of the host, in hex. Its
+    /// address and name can change; this cannot, so the screens use it to keep
+    /// what they remember about one host's budget apart from another's.
+    pub connected_fingerprint: Option<String>,
     /// The host this computer joined, if it has paired with one.
     pub saved_host: Option<SavedHostView>,
     /// The connection to the host dropped and has not been re-established.
@@ -279,7 +283,16 @@ pub fn status_of(state: &AppState) -> HostingStatus {
     // literal the guards are temporaries that all live until the literal ends,
     // so taking the same mutex twice there deadlocks the thread — which is
     // exactly what reading `lost` twice did.
-    let connected = lock(&state.multi_user.client).is_some();
+    let (connected, connected_fingerprint) = {
+        let client = lock(&state.multi_user.client);
+        (
+            client.is_some(),
+            client
+                .as_ref()
+                .and_then(|c| c.host_fingerprint())
+                .map(|f| f.to_hex()),
+        )
+    };
     let signed_in_as = lock(&state.multi_user.connected_as).clone();
     let connected_to = lock(&state.multi_user.connected_to).clone();
     let lost_reason = lock(&state.multi_user.lost).clone();
@@ -294,6 +307,7 @@ pub fn status_of(state: &AppState) -> HostingStatus {
         connected,
         signed_in_as,
         connected_to,
+        connected_fingerprint,
         saved_host,
         lost: lost_reason.is_some(),
         lost_reason,

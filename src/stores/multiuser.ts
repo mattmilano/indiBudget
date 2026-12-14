@@ -31,6 +31,11 @@ export interface HostingStatus {
   signed_in_as: string | null;
   /** While connected: the hosting computer's name, or its address. */
   connected_to: string | null;
+  /**
+   * While connected: the host's identity fingerprint, in hex. Stays the same
+   * when its address or name changes, so it names the host's budget.
+   */
+  connected_fingerprint: string | null;
   /** The host this computer paired with, remembered across restarts. */
   saved_host: SavedHost | null;
   /** The connection to the host dropped and has not been re-established. */
@@ -99,6 +104,7 @@ export const useMultiUserStore = defineStore('multiuser', () => {
     connected: false,
     signed_in_as: null,
     connected_to: null,
+    connected_fingerprint: null,
     saved_host: null,
     lost: false,
     lost_reason: null,
@@ -163,6 +169,7 @@ export const useMultiUserStore = defineStore('multiuser', () => {
       before.connected !== status.value.connected ||
       before.signed_in_as !== status.value.signed_in_as ||
       before.connected_to !== status.value.connected_to ||
+      before.connected_fingerprint !== status.value.connected_fingerprint ||
       before.lost !== status.value.lost
     ) {
       newSession();

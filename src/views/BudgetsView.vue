@@ -8,6 +8,7 @@ import EditHoldNotice from '../components/EditHoldNotice.vue';
 import SaveRefusalNotice from '../components/SaveRefusalNotice.vue';
 import { useLease } from '../composables/useLease';
 import { useSaveConflict } from '../composables/useSaveConflict';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 
 const budgetsStore = useBudgetsStore();
 const categoriesStore = useCategoriesStore();
@@ -304,8 +305,13 @@ async function handleDeleteBudget() {
   }
 }
 
-onMounted(async () => {
+async function load() {
   await Promise.all([categoriesStore.fetchCategories(), budgetsStore.fetchBudgetStatus()]);
+}
+onMounted(load);
+useLiveRefresh(load, {
+  busy: () =>
+    showAddModal.value || showEditModal.value || showTemplateModal.value || showDeleteConfirm.value,
 });
 </script>
 

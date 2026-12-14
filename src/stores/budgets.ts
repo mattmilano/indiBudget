@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import type { Budget, CreateBudgetRequest, BudgetStatus } from '../types';
 import * as api from '../services/api';
+import { guardSession } from './sessionGuard';
 
 type UpdateBudgetPayload = Partial<Budget> & { id: string };
 
@@ -10,6 +11,13 @@ export const useBudgetsStore = defineStore('budgets', () => {
   const budgetStatus = ref<BudgetStatus[]>([]);
   const loading = ref(false);
   const error = ref<string | null>(null);
+
+  const session = guardSession(() => {
+    budgets.value = [];
+    budgetStatus.value = [];
+    loading.value = false;
+    error.value = null;
+  });
 
   const activeBudgets = computed(() => budgets.value.filter(b => b.is_active));
 
@@ -30,42 +38,58 @@ export const useBudgetsStore = defineStore('budgets', () => {
   });
 
   async function fetchBudgets() {
+    const epoch = session.epoch();
     loading.value = true;
     error.value = null;
     try {
-      budgets.value = await api.getBudgets();
+      const result = await api.getBudgets();
+      if (!session.isCurrent(epoch)) return;
+      budgets.value = result;
     } catch (e) {
+      if (!session.isCurrent(epoch)) return;
+      // A refused read leaves nothing behind rather than the last answer,
+      // which may hold records this person may no longer see.
+      budgets.value = [];
       error.value = String(e);
     } finally {
-      loading.value = false;
+      if (session.isCurrent(epoch)) loading.value = false;
     }
   }
 
   async function fetchBudgetStatus(asOfDate?: string) {
+    const epoch = session.epoch();
     loading.value = true;
     error.value = null;
     try {
-      budgetStatus.value = await api.getBudgetStatus(asOfDate);
+      const result = await api.getBudgetStatus(asOfDate);
+      if (!session.isCurrent(epoch)) return;
+      budgetStatus.value = result;
     } catch (e) {
+      if (!session.isCurrent(epoch)) return;
+      // A refused read leaves nothing behind rather than the last answer,
+      // which may hold records this person may no longer see.
+      budgetStatus.value = [];
       error.value = String(e);
     } finally {
-      loading.value = false;
+      if (session.isCurrent(epoch)) loading.value = false;
     }
   }
 
   async function createBudget(request: CreateBudgetRequest) {
+    const epoch = session.epoch();
     loading.value = true;
     error.value = null;
     try {
       const budget = await api.createBudget(request);
+      if (!session.isCurrent(epoch)) return budget;
       budgets.value.push(budget);
       await fetchBudgetStatus();
       return budget;
     } catch (e) {
-      error.value = String(e);
+      if (session.isCurrent(epoch)) error.value = String(e);
       throw e;
     } finally {
-      loading.value = false;
+      if (session.isCurrent(epoch)) loading.value = false;
     }
   }
 
@@ -75,10 +99,12 @@ export const useBudgetsStore = defineStore('budgets', () => {
    * caller, which keeps the form open rather than overwriting the other change.
    */
   async function updateBudget(request: UpdateBudgetPayload, expectedRowVersion?: number) {
+    const epoch = session.epoch();
     loading.value = true;
     error.value = null;
     try {
       const budget = await api.updateBudget(request, expectedRowVersion);
+      if (!session.isCurrent(epoch)) return budget;
       const index = budgets.value.findIndex(b => b.id === budget.id);
       if (index !== -1) {
         budgets.value[index] = budget;
@@ -86,25 +112,27 @@ export const useBudgetsStore = defineStore('budgets', () => {
       await fetchBudgetStatus();
       return budget;
     } catch (e) {
-      error.value = String(e);
+      if (session.isCurrent(epoch)) error.value = String(e);
       throw e;
     } finally {
-      loading.value = false;
+      if (session.isCurrent(epoch)) loading.value = false;
     }
   }
 
   async function deleteBudget(id: string) {
+    const epoch = session.epoch();
     loading.value = true;
     error.value = null;
     try {
       await api.deleteBudget(id);
+      if (!session.isCurrent(epoch)) return;
       budgets.value = budgets.value.filter(b => b.id !== id);
       await fetchBudgetStatus();
     } catch (e) {
-      error.value = String(e);
+      if (session.isCurrent(epoch)) error.value = String(e);
       throw e;
     } finally {
-      loading.value = false;
+      if (session.isCurrent(epoch)) loading.value = false;
     }
   }
 
