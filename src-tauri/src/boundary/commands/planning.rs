@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::money::{guard_version, settled};
+use super::money::{guarded_update, settled};
 use super::{after_delete, after_write, db_err, ok, Written};
 use crate::boundary::leases::Leasable;
 use crate::boundary::registry::{decode, BoundaryCtx, Registry};
@@ -72,13 +72,12 @@ fn h_get_budget(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> 
 
 fn h_update_budget(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let request: UpdateBudgetRequest = decode::<Wrapped<_>>(args.clone())?.request;
-    guard_version(ctx, &args, Stamped::Budgets, "budget", &request.id)?;
     let id = request.id.clone();
-    ctx.db.with_connection(|conn| {
+    guarded_update(ctx, &args, Stamped::Budgets, "budget", &id, |conn| {
         let mut budget = repository::get_budget(conn, &id)?;
         request.apply_to(&mut budget);
-        repository::update_budget(conn, &budget)
-    }).map_err(db_err)?;
+        Ok(repository::update_budget(conn, &budget)?)
+    })?;
     after_write(ctx, Written { table: Stamped::Budgets, area: Area::Planning,
         record_kind: "budget", id: &id, is_new: false, leasable: Some(Leasable::Budget) })?;
     ok(settled(ctx, |c| repository::get_budget(c, &id))?)
@@ -117,13 +116,12 @@ fn h_get_goal(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
 
 fn h_update_goal(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let request: UpdateGoalRequest = decode::<Wrapped<_>>(args.clone())?.request;
-    guard_version(ctx, &args, Stamped::SavingsGoals, "goal", &request.id)?;
     let id = request.id.clone();
-    ctx.db.with_connection(|conn| {
+    guarded_update(ctx, &args, Stamped::SavingsGoals, "goal", &id, |conn| {
         let mut goal = repository::get_goal(conn, &id)?;
         request.apply_to(&mut goal);
-        repository::update_goal(conn, &goal)
-    }).map_err(db_err)?;
+        Ok(repository::update_goal(conn, &goal)?)
+    })?;
     after_write(ctx, Written { table: Stamped::SavingsGoals, area: Area::Planning,
         record_kind: "goal", id: &id, is_new: false, leasable: Some(Leasable::Goal) })?;
     ok(settled(ctx, |c| repository::get_goal(c, &id))?)
@@ -173,17 +171,14 @@ fn h_get_recurring_by_id(ctx: &BoundaryCtx, args: Value) -> Result<Value, Bounda
 
 fn h_update_recurring(ctx: &BoundaryCtx, args: Value) -> Result<Value, BoundaryError> {
     let request: UpdateRecurringRequest = decode::<Wrapped<_>>(args.clone())?.request;
-    guard_version(ctx, &args, Stamped::RecurringTransactions, "recurring payment", &request.id)?;
     let id = request.id.clone();
-    let mut recurring = ctx
-        .db
-        .with_connection(|conn| repository::get_recurring_by_id(conn, &id))
-        .map_err(|_| BoundaryError::invalid("That scheduled transaction has been deleted."))?;
-    request.apply_to(&mut recurring);
-    recurring.check().map_err(BoundaryError::invalid)?;
-    ctx.db
-        .with_connection(|conn| repository::update_recurring(conn, &recurring))
-        .map_err(db_err)?;
+    guarded_update(ctx, &args, Stamped::RecurringTransactions, "recurring payment", &id, |conn| {
+        let mut recurring = repository::get_recurring_by_id(conn, &id)
+            .map_err(|_| BoundaryError::invalid("That scheduled transaction has been deleted."))?;
+        request.apply_to(&mut recurring);
+        recurring.check().map_err(BoundaryError::invalid)?;
+        Ok(repository::update_recurring(conn, &recurring)?)
+    })?;
     after_write(ctx, Written { table: Stamped::RecurringTransactions, area: Area::Planning,
         record_kind: "recurring", id: &id, is_new: false, leasable: None })?;
     ok(settled(ctx, |c| repository::get_recurring_by_id(c, &id))?)

@@ -16,13 +16,6 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "dialog:allow-message",
-    "dialog:allow-confirm",
-    {
-      "identifier": "http:default",
-      "allow": [
-        { "url": "https://*.simplefin.org/*" },
-        { "url": "https://beta-bridge.simplefin.org/*" }
-      ]
-    }
+    "dialog:allow-confirm"
   ]
 }

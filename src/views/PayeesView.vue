@@ -3,6 +3,7 @@ import { ref, onMounted, computed, watch } from 'vue';
 import { useTransactionsStore, useCategoriesStore } from '../stores';
 import { localDate } from '../utils/dates';
 import { useLiveRefresh } from '../composables/useLiveRefresh';
+import { isPosted } from '../utils/posted';
 
 const transactionsStore = useTransactionsStore();
 const categoriesStore = useCategoriesStore();
@@ -46,7 +47,7 @@ const payeesData = computed(() => {
     };
 
     existing.transactionCount++;
-    if (tx.transaction_type === 'expense') {
+    if (tx.transaction_type === 'expense' && isPosted(tx)) {
       existing.totalSpent += parseFloat(tx.amount) || 0;
     }
     if (tx.date > existing.lastTransaction) {

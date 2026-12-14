@@ -821,8 +821,8 @@ pub fn update_transaction(
             let id = request.id.clone();
             let mut tx = repository::get_transaction(conn, &id)?;
             request.apply_to(&mut tx);
-            repository::update_transaction(conn, &tx)?;
-            Ok(tx)
+            repository::all_or_nothing(conn, |conn| repository::update_transaction(conn, &tx))?;
+            repository::get_transaction(conn, &id)
         })
     })
 }
@@ -834,10 +834,14 @@ pub fn delete_transaction(state: State<AppState>, id: String) -> Result<(), Stri
     })
 }
 
-/// Create a transfer between two accounts. This creates two linked transactions:
-/// - An expense from the source account (outgoing)
-/// - An income to the destination account (incoming)
-/// Both transactions share the same transfer_pair_id so they stay in sync.
+/// Create a transfer between two accounts: two linked rows sharing one
+/// `transfer_pair_id`, the money leaving one account and arriving in the other.
+///
+/// Each side stores its own direction, so the descriptions below are only
+/// words for the person and can be edited freely. Both rows are written as one
+/// change: a transfer that stopped half-way would take money out of one
+/// account without putting it anywhere.
+///
 /// One implementation, two entry points: the Tauri command below and the
 /// boundary handler both call this, so a transfer made from a laptop takes
 /// exactly the same path as one made at the host.
@@ -848,60 +852,66 @@ pub(crate) fn ops_create_transfer(
     use uuid::Uuid;
 
     if request.from_account_id == request.to_account_id {
-        return Err("Cannot transfer to the same account".to_string());
+        return Err("A transfer needs two different accounts.".to_string());
+    }
+    if request.amount <= Decimal::ZERO {
+        return Err("A transfer needs an amount more than zero.".to_string());
     }
 
     db.with_connection(|conn| {
-            // Verify both accounts exist
-            let from_account = repository::get_account(conn, &request.from_account_id)?;
-            let to_account = repository::get_account(conn, &request.to_account_id)?;
+        let from_account = repository::get_account(conn, &request.from_account_id)
+            .map_err(|_| DatabaseError::InvalidData("The account to transfer from no longer exists.".into()))?;
+        let to_account = repository::get_account(conn, &request.to_account_id)
+            .map_err(|_| DatabaseError::InvalidData("The account to transfer to no longer exists.".into()))?;
 
-            let transfer_pair_id = Uuid::new_v4().to_string();
+        let transfer_pair_id = Uuid::new_v4().to_string();
 
-            // Description format is important for balance computation
-            // "Transfer to" prefix indicates outgoing (subtract from balance)
-            // "Transfer from" prefix indicates incoming (add to balance)
-            let from_desc = request.description.clone()
-                .map(|d| format!("Transfer to {}: {}", to_account.name, d))
-                .unwrap_or_else(|| format!("Transfer to {}", to_account.name));
-            let to_desc = request.description.clone()
-                .map(|d| format!("Transfer from {}: {}", from_account.name, d))
-                .unwrap_or_else(|| format!("Transfer from {}", from_account.name));
+        let from_desc = request.description.clone()
+            .map(|d| format!("Transfer to {}: {}", to_account.name, d))
+            .unwrap_or_else(|| format!("Transfer to {}", to_account.name));
+        let to_desc = request.description.clone()
+            .map(|d| format!("Transfer from {}: {}", from_account.name, d))
+            .unwrap_or_else(|| format!("Transfer from {}", from_account.name));
 
-            // Create outgoing transaction (expense from source)
-            let mut from_tx = Transaction::new(
-                request.from_account_id.clone(),
-                TransactionType::Transfer,
-                request.amount,
-                request.date,
-                from_desc,
-            );
-            from_tx.transfer_account_id = Some(request.to_account_id.clone());
-            from_tx.transfer_pair_id = Some(transfer_pair_id.clone());
-            from_tx.notes = request.notes.clone();
+        let mut from_tx = Transaction::new(
+            request.from_account_id.clone(),
+            TransactionType::Transfer,
+            request.amount,
+            request.date,
+            from_desc,
+        );
+        from_tx.transfer_account_id = Some(request.to_account_id.clone());
+        from_tx.transfer_pair_id = Some(transfer_pair_id.clone());
+        from_tx.transfer_direction = Some(TransferDirection::Out);
+        from_tx.notes = request.notes.clone();
 
-            // Create incoming transaction (income to destination)
-            let mut to_tx = Transaction::new(
-                request.to_account_id.clone(),
-                TransactionType::Transfer,
-                request.amount,
-                request.date,
-                to_desc,
-            );
-            to_tx.transfer_account_id = Some(request.from_account_id.clone());
-            to_tx.transfer_pair_id = Some(transfer_pair_id.clone());
-            to_tx.notes = request.notes;
+        let mut to_tx = Transaction::new(
+            request.to_account_id.clone(),
+            TransactionType::Transfer,
+            request.amount,
+            request.date,
+            to_desc,
+        );
+        to_tx.transfer_account_id = Some(request.from_account_id.clone());
+        to_tx.transfer_pair_id = Some(transfer_pair_id.clone());
+        to_tx.transfer_direction = Some(TransferDirection::In);
+        to_tx.notes = request.notes;
 
+        repository::all_or_nothing(conn, |conn| {
             repository::create_transaction(conn, &from_tx)?;
-            repository::create_transaction(conn, &to_tx)?;
+            repository::create_transaction(conn, &to_tx)
+        })?;
 
-            Ok(TransferResult {
-                from_transaction_id: from_tx.id,
-                to_transaction_id: to_tx.id,
-                transfer_pair_id,
-            })
+        Ok(TransferResult {
+            from_transaction_id: from_tx.id,
+            to_transaction_id: to_tx.id,
+            transfer_pair_id,
         })
-    .map_err(|e| e.to_string())
+    })
+    .map_err(|e| match e {
+        DatabaseError::InvalidData(sentence) => sentence,
+        other => format!("The transfer could not be saved, and nothing was changed: {other}"),
+    })
 }
 
 #[tauri::command]
@@ -1020,39 +1030,40 @@ pub fn delete_budget(state: State<AppState>, id: String) -> Result<(), String> {
 
 /// One implementation, two entry points — the Tauri command below and the
 /// boundary handler both call this.
+///
+/// Reads only the spending the budgets can depend on — each budget's current
+/// period, and for a rollover budget every period since it started — already
+/// summed per category and day by the database. The connection is let go
+/// before the figures are worked out.
 pub(crate) fn ops_get_budget_status(
     db: &Database,
     as_of_date: Option<NaiveDate>,
 ) -> DbResult<Vec<BudgetStatus>> {
+    use services::reports::{budget_reads_from, budget_reads_to, budget_status_from_spending};
+
     let date = as_of_date.unwrap_or_else(|| chrono::Utc::now().date_naive());
 
-        db.with_connection(|conn| {
-            let budgets = repository::get_all_budgets(conn)?;
-            let categories = repository::get_all_categories(conn)?;
-            let transactions = repository::get_transactions(
-                conn,
-                &TransactionFilter {
-                    account_ids: None,
-                    category_ids: None,
-                    transaction_types: None,
-                    start_date: None,
-                    end_date: None,
-                    min_amount: None,
-                    max_amount: None,
-                    search_text: None,
-                    status: None,
-                },
-            )?;
+    let (budgets, categories, spending) = db.with_connection(|conn| {
+        let budgets = repository::get_all_budgets(conn)?;
+        let categories = repository::get_all_categories(conn)?;
+        let from = budgets.iter().map(|b| budget_reads_from(b, date)).min();
+        let to = budgets.iter().map(|b| budget_reads_to(b, date)).max();
+        let spending = match (from, to) {
+            (Some(from), Some(to)) => repository::posted_spending_by_category_day(conn, from, to)?,
+            _ => Default::default(),
+        };
+        Ok((budgets, categories, spending))
+    })?;
 
-            let statuses: Vec<BudgetStatus> = budgets
-                .iter()
-                .map(|b| {
-                    services::reports::calculate_budget_status(b, &transactions, &categories, date)
-                })
-                .collect();
-
-            Ok(statuses)
+    let none = std::collections::BTreeMap::new();
+    Ok(budgets
+        .iter()
+        .map(|b| {
+            let category = categories.iter().find(|c| c.id == b.category_id);
+            let daily = spending.get(&b.category_id).unwrap_or(&none);
+            budget_status_from_spending(b, daily, category, date)
         })
+        .collect())
 }
 
 #[tauri::command]
@@ -1521,19 +1532,7 @@ pub(crate) fn ops_get_spending_by_category(
 ) -> DbResult<Vec<services::reports::SpendingByCategory>> {
 
         db.with_connection(|conn| {
-            let filter = TransactionFilter {
-                account_ids: None,
-                category_ids: None,
-                transaction_types: Some(vec![TransactionType::Expense]),
-                start_date,
-                end_date,
-                min_amount: None,
-                max_amount: None,
-                search_text: None,
-                status: None,
-            };
-
-            let transactions = repository::get_transactions(conn, &filter)?;
+            let transactions = repository::get_posted_transactions(conn, start_date, end_date)?;
             let categories = repository::get_all_categories(conn)?;
 
             Ok(services::reports::calculate_spending_by_category(
@@ -1561,20 +1560,7 @@ pub(crate) fn ops_get_monthly_trends(
     let months = months.unwrap_or(12);
 
         db.with_connection(|conn| {
-            let transactions = repository::get_transactions(
-                conn,
-                &TransactionFilter {
-                    account_ids: None,
-                    category_ids: None,
-                    transaction_types: None,
-                    start_date: None,
-                    end_date: None,
-                    min_amount: None,
-                    max_amount: None,
-                    search_text: None,
-                    status: None,
-                },
-            )?;
+            let transactions = repository::get_posted_transactions(conn, None, None)?;
 
             Ok(services::reports::calculate_monthly_trends(
                 &transactions,
@@ -1593,41 +1579,36 @@ pub fn get_monthly_trends(
 
 /// One implementation, two entry points — the Tauri command below and the
 /// boundary handler both call this.
+///
+/// The balance line starts from what the accounts held the day the period
+/// began, rebuilt from their opening balances and everything dated before it.
+/// Starting from today's balance would count the period twice and bring in
+/// everything after it.
 pub(crate) fn ops_get_cash_flow_report(
     db: &Database,
     start_date: NaiveDate,
     end_date: NaiveDate,
 ) -> DbResult<services::reports::CashFlowReport> {
+    let (transactions, categories, opening, active) = db.with_connection(|conn| {
+        Ok((
+            repository::get_posted_transactions(conn, Some(start_date), Some(end_date))?,
+            repository::get_all_categories(conn)?,
+            repository::total_balance_before(conn, start_date)?,
+            repository::active_account_ids(conn)?,
+        ))
+    })?;
 
-        db.with_connection(|conn| {
-            let transactions = repository::get_transactions(
-                conn,
-                &TransactionFilter {
-                    account_ids: None,
-                    category_ids: None,
-                    transaction_types: None,
-                    start_date: Some(start_date),
-                    end_date: Some(end_date),
-                    min_amount: None,
-                    max_amount: None,
-                    search_text: None,
-                    status: None,
-                },
-            )?;
-
-            let categories = repository::get_all_categories(conn)?;
-            let accounts = repository::get_all_accounts(conn)?;
-
-            let starting_balance: Decimal = accounts.iter().map(|a| a.balance).sum();
-
-            Ok(services::reports::calculate_cash_flow(
-                &transactions,
-                &categories,
-                start_date,
-                end_date,
-                starting_balance,
-            ))
-        })
+    // The opening balance covers the accounts still in use, so the balance
+    // line follows only theirs; income and expenses cover every row, as the
+    // other reports do.
+    Ok(services::reports::calculate_cash_flow_for(
+        &transactions,
+        &categories,
+        start_date,
+        end_date,
+        opening,
+        |tx| active.contains(&tx.account_id),
+    ))
 }
 
 #[tauri::command]
@@ -1647,19 +1628,10 @@ pub(crate) fn ops_calendar_events(
     end_date: NaiveDate,
 ) -> DbResult<Vec<CalendarEvent>> {
         db.with_connection(|conn| {
-            let filter = TransactionFilter {
-                account_ids: None,
-                category_ids: None,
-                transaction_types: None,
-                start_date: Some(start_date),
-                end_date: Some(end_date),
-                min_amount: None,
-                max_amount: None,
-                search_text: None,
-                status: None,
-            };
-
-            let transactions = repository::get_transactions(conn, &filter)?;
+            // Posted rows only: a void row moved no money, and a split shows
+            // as its parts, so the day's totals count each amount once.
+            let transactions =
+                repository::get_posted_transactions(conn, Some(start_date), Some(end_date))?;
             let categories = repository::get_all_categories(conn)?;
             let accounts = repository::get_all_accounts(conn)?;
 

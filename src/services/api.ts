@@ -46,6 +46,8 @@ import type {
   SimpleFINSyncInterval,
   SimpleFINSyncReport,
   SimpleFINReviewItem,
+  SplitResult,
+  TransactionPage,
 } from '../types';
 
 /**
@@ -99,6 +101,15 @@ export const getTransactions = (filter: TransactionFilter = {}) =>
   invoke<Transaction[]>('get_transactions', { filter });
 
 export const getTransaction = (id: string) => invoke<Transaction>('get_transaction', { id });
+
+/**
+ * One page of the rows matching `filter`, newest first, with the count and
+ * totals of every match. The host filters and totals, so only the page
+ * travels: a whole budget's list can be larger than one message to another
+ * computer may be. The host sends at most `MAX_PAGE_ROWS` rows.
+ */
+export const getTransactionsPage = (filter: TransactionFilter, offset: number, limit: number) =>
+  invoke<TransactionPage>('get_transactions_page', { filter, page: { offset, limit } });
 
 export const updateTransaction = (
   request: Partial<Transaction> & { id: string },
@@ -312,59 +323,32 @@ export const updateRecurring = (
 export const getGoal = (id: string) => invoke<SavingsGoal>('get_goal', { id });
 
 // Split Transactions
-export const createSplitTransaction = async (
+//
+// Each of these is one command on the host and one change to the database:
+// marking the parent and writing its parts either all land or none do.
+
+/** Split a transaction into parts, or replace the parts it already has. */
+export const createSplitTransaction = (
   parentTransactionId: string,
-  parts: SplitPart[]
-): Promise<Transaction[]> => {
-  // Get the parent transaction
-  const parent = await getTransaction(parentTransactionId);
+  parts: SplitPart[],
+  expectedRowVersion?: number
+) =>
+  invoke<SplitResult>(
+    'split_transaction',
+    versioned({ parent_transaction_id: parentTransactionId, parts }, expectedRowVersion)
+  );
 
-  // Mark parent as split
-  await updateTransaction({
-    id: parentTransactionId,
-    is_split: true,
-  });
+export const getSplitParts = (parentTransactionId: string) =>
+  invoke<Transaction[]>('get_split_parts', { parentTransactionId });
 
-  // Create child transactions for each split part
-  const childTransactions: Transaction[] = [];
-  for (const part of parts) {
-    const child = await invoke<Transaction>('create_transaction', {
-      request: {
-        account_id: parent.account_id,
-        transaction_type: parent.transaction_type,
-        amount: part.amount,
-        date: parent.date,
-        description: part.description || parent.description,
-        category_id: part.category_id,
-        payee: parent.payee,
-        status: parent.status,
-        parent_transaction_id: parentTransactionId,
-      },
-    });
-    childTransactions.push(child);
-  }
-
-  return childTransactions;
-};
-
-export const getSplitParts = async (parentTransactionId: string): Promise<Transaction[]> => {
-  const allTransactions = await getTransactions({});
-  return allTransactions.filter(t => t.parent_transaction_id === parentTransactionId);
-};
-
-export const unsplitTransaction = async (parentTransactionId: string): Promise<void> => {
-  // Get and delete all child transactions
-  const children = await getSplitParts(parentTransactionId);
-  for (const child of children) {
-    await deleteTransaction(child.id);
-  }
-
-  // Mark parent as not split
-  await updateTransaction({
-    id: parentTransactionId,
-    is_split: false,
-  });
-};
+/** Remove a split's parts and let the original transaction count again. */
+export const unsplitTransaction = (parentTransactionId: string, expectedRowVersion?: number) =>
+  invoke<Transaction>(
+    'remove_split',
+    expectedRowVersion === undefined
+      ? { parentTransactionId }
+      : { parentTransactionId, expected_row_version: expectedRowVersion }
+  );
 
 // Bank sync (SimpleFIN). Host-only: the credential lives in this computer's
 // keychain and every request to SimpleFIN is made from Rust. `invoke` refuses

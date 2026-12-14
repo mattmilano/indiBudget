@@ -160,6 +160,11 @@ pub struct BudgetStatus {
     pub period_start: NaiveDate,
     pub period_end: NaiveDate,
     pub is_over_budget: bool,
+    /// Unspent money brought in from earlier periods, for a budget with
+    /// rollover on; zero otherwise. `remaining` and `percentage_used` are
+    /// measured against the amount plus this.
+    #[serde(default)]
+    pub rolled_over: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -406,6 +406,12 @@ useLiveRefresh(load, {
                 {{ status.is_over_budget ? 'Over by' : 'Remaining:' }}
                 {{ formatCurrency(Math.abs(parseFloat(status.remaining))) }}
               </p>
+              <p
+                v-if="status.rolled_over && parseFloat(status.rolled_over) > 0"
+                class="text-xs text-gray-500 dark:text-gray-400"
+              >
+                Includes {{ formatCurrency(status.rolled_over) }} carried over
+              </p>
             </div>
             <div class="flex gap-1">
               <button
