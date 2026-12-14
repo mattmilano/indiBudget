@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod backup_envelope;
 pub mod categorizer;
 pub mod encryption;
 pub mod importer;

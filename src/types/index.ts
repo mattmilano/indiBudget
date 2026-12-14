@@ -386,6 +386,53 @@ export interface BackupMetadata {
   account_count: number;
   transaction_count: number;
   category_count: number;
+  // Counted from backup format 2.0; zero when read from a 1.0 file.
+  budget_count: number;
+  recurring_count: number;
+  goal_count: number;
+  goal_contribution_count: number;
+  category_rule_count: number;
+  cancelled_subscription_count: number;
+  /** Sentences naming what the backup deliberately leaves out, and why. */
+  excluded: string[];
+}
+
+/** What a backup file is, read before any password is asked for. */
+export interface BackupFileInfo {
+  encrypted: boolean;
+  created_at: string | null;
+  /** Absent for a password-protected file, which keeps even its counts inside the encryption. */
+  metadata: BackupMetadata | null;
+}
+
+/**
+ * `empty`: the budget had no records of its own, so the result is an exact copy.
+ * `merge`: the budget already had data, so only records it lacked are added.
+ */
+export type RestoreMode = 'empty' | 'merge';
+
+export interface RestoreCounts {
+  kind: string;
+  label: string;
+  /** The label for exactly one record ("account"). */
+  singular: string;
+  in_backup: number;
+  /** Not in the budget before; added with the backup's id. */
+  added: number;
+  /** Already in the budget and identical; skipped. */
+  already_present: number;
+  /** Already in the budget but changed since the backup; the budget's copy was kept. */
+  kept_existing: number;
+  /** Built-in categories replaced with the backup's copy (empty mode only). */
+  replaced: number;
+}
+
+/** What a restore did, or for a preview (`dry_run`) would do. */
+export interface RestoreReport {
+  mode: RestoreMode;
+  dry_run: boolean;
+  backup: BackupMetadata;
+  kinds: RestoreCounts[];
 }
 
 export interface DetectedRecurring {

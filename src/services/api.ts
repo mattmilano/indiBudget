@@ -34,6 +34,8 @@ import type {
   BillReminder,
   EncryptionStatus,
   BackupMetadata,
+  BackupFileInfo,
+  RestoreReport,
   AutoCategorizeResult,
   BatchCategorizeResult,
   UserCategoryRule,
@@ -236,14 +238,22 @@ export const changeEncryptionPassword = (oldPassword: string, newPassword: strin
   invoke<void>('change_encryption_password', { oldPassword, newPassword });
 
 // Backup
-export const exportBackup = (path: string) =>
-  invoke<BackupMetadata>('export_backup', { path });
+//
+// A password, when given, encrypts the export; without one the file is plain
+// JSON that anyone holding it can read. Restores return what actually
+// happened, record by record, not what the file claims to hold.
+export const exportBackup = (path: string, password?: string) =>
+  invoke<BackupMetadata>('export_backup', { path, password: password ?? null });
 
-export const importBackup = (path: string) =>
-  invoke<BackupMetadata>('import_backup', { path });
+export const importBackup = (path: string, password?: string) =>
+  invoke<RestoreReport>('import_backup', { path, password: password ?? null });
+
+/** What restoring would do, checked in full and then undone. Changes nothing. */
+export const previewBackupImport = (path: string, password?: string) =>
+  invoke<RestoreReport>('preview_backup_import', { path, password: password ?? null });
 
 export const getBackupInfo = (path: string) =>
-  invoke<BackupMetadata>('get_backup_info', { path });
+  invoke<BackupFileInfo>('get_backup_info', { path });
 
 export const getDefaultBackupPath = () =>
   invoke<string>('get_default_backup_path');

@@ -5,7 +5,15 @@ import * as api from '../services/api';
 import * as simplefin from '../services/simplefin';
 import { useTheme, type ThemeMode } from '../composables/useTheme';
 import { useAccountsStore } from '../stores';
-import type { EncryptionStatus, BackupMetadata, SimpleFINConfig, SimpleFINAccount } from '../types';
+import BackupRestoreDialog from '../components/BackupRestoreDialog.vue';
+import {
+  PLAINTEXT_WARNING,
+  PASSWORD_WARNING,
+  NEVER_RESTORED,
+  MIN_BACKUP_PASSWORD_LENGTH,
+  describeRestoreResult,
+} from '../utils/backup';
+import type { EncryptionStatus, BackupMetadata, RestoreReport, SimpleFINConfig, SimpleFINAccount } from '../types';
 
 const { currentTheme, setTheme } = useTheme();
 const accountsStore = useAccountsStore();
@@ -56,6 +64,13 @@ const backupMessage = ref('');
 const backupError = ref('');
 const isBackupLoading = ref(false);
 const lastBackupInfo = ref<BackupMetadata | null>(null);
+// Export protection. Off by default only because a forgotten password makes
+// the backup useless; the plain-text warning is shown whenever it is off.
+const protectBackup = ref(false);
+const backupPassword = ref('');
+const backupPasswordConfirm = ref('');
+// The file being restored; the restore dialog is open while it is set.
+const restorePath = ref<string | null>(null);
 
 function checkBackupStatus() {
   const lastBackup = localStorage.getItem('indibudget-last-backup');
@@ -194,29 +209,53 @@ async function checkNotificationsNow() {
   }
 }
 
+function backupErrorSentence(e: unknown, fallback: string): string {
+  if (typeof e === 'string' && e.length > 0) return e;
+  if (e instanceof Error && e.message) return e.message;
+  return fallback;
+}
+
 async function exportData() {
   backupMessage.value = '';
   backupError.value = '';
+
+  if (protectBackup.value) {
+    if (backupPassword.value.length < MIN_BACKUP_PASSWORD_LENGTH) {
+      backupError.value = `A backup password needs at least ${MIN_BACKUP_PASSWORD_LENGTH} characters.`;
+      return;
+    }
+    if (backupPassword.value !== backupPasswordConfirm.value) {
+      backupError.value = 'The two passwords do not match. Type the same password in both boxes.';
+      return;
+    }
+  }
 
   try {
     const defaultPath = await api.getDefaultBackupPath();
     const path = await save({
       defaultPath,
-      filters: [{ name: 'JSON Backup', extensions: ['json'] }],
-      title: 'Export Backup',
+      filters: [{ name: 'indiBudget backup', extensions: ['json'] }],
+      title: protectBackup.value ? 'Export password-protected backup' : 'Export unprotected backup',
     });
 
     if (!path) return;
 
     isBackupLoading.value = true;
-    const metadata = await api.exportBackup(path);
+    const metadata = await api.exportBackup(path, protectBackup.value ? backupPassword.value : undefined);
     lastBackupInfo.value = metadata;
     recordBackup(); // Track the backup date
-    backupMessage.value = `Backup exported successfully! ${metadata.account_count} accounts, ${metadata.transaction_count} transactions.`;
-    setTimeout(() => { backupMessage.value = ''; }, 5000);
+    backupMessage.value =
+      `Backup exported: ${metadata.account_count} accounts, ${metadata.transaction_count} transactions, ` +
+      `${metadata.category_count} categories, ${metadata.budget_count} budgets and ${metadata.goal_count} goals. ` +
+      (protectBackup.value
+        ? 'It is protected with your password.'
+        : 'It is not password-protected, so keep it somewhere private.');
+    backupPassword.value = '';
+    backupPasswordConfirm.value = '';
+    setTimeout(() => { backupMessage.value = ''; }, 8000);
   } catch (e) {
     console.error('Failed to export backup:', e);
-    backupError.value = 'Failed to export backup. Please try again.';
+    backupError.value = backupErrorSentence(e, 'The backup could not be exported. Please try again.');
   } finally {
     isBackupLoading.value = false;
   }
@@ -229,38 +268,25 @@ async function importData() {
   try {
     const path = await open({
       multiple: false,
-      filters: [{ name: 'JSON Backup', extensions: ['json'] }],
-      title: 'Import Backup',
+      filters: [{ name: 'indiBudget backup', extensions: ['json'] }],
+      title: 'Restore a backup',
     });
 
     if (!path || typeof path !== 'string') return;
-
-    // First, get info about the backup
-    const info = await api.getBackupInfo(path);
-
-    // Confirm import
-    const confirmed = confirm(
-      `This backup contains:\n` +
-      `- ${info.account_count} accounts\n` +
-      `- ${info.transaction_count} transactions\n` +
-      `- ${info.category_count} categories\n\n` +
-      `Created: ${new Date(info.created_at).toLocaleString()}\n\n` +
-      `Do you want to import this backup?`
-    );
-
-    if (!confirmed) return;
-
-    isBackupLoading.value = true;
-    const metadata = await api.importBackup(path);
-    lastBackupInfo.value = metadata;
-    backupMessage.value = `Backup imported successfully! ${metadata.account_count} accounts, ${metadata.transaction_count} transactions restored.`;
-    setTimeout(() => { backupMessage.value = ''; }, 5000);
+    // The dialog reads the file, asks for a password if it has one, and
+    // shows what will happen before anything changes.
+    restorePath.value = path;
   } catch (e) {
-    console.error('Failed to import backup:', e);
-    backupError.value = 'Failed to import backup. Please check the file format.';
-  } finally {
-    isBackupLoading.value = false;
+    console.error('Failed to choose a backup:', e);
+    backupError.value = backupErrorSentence(e, 'The backup could not be opened. Please try again.');
   }
+}
+
+async function onRestored(report: RestoreReport) {
+  restorePath.value = null;
+  backupMessage.value = describeRestoreResult(report);
+  // Accounts are on screen across the app; refresh them so new balances show.
+  await accountsStore.fetchAccounts();
 }
 
 // Encryption functions
@@ -892,35 +918,79 @@ function formatLastSync(dateStr: string | null): string {
             <span class="text-sm font-medium text-gray-900 dark:text-white">{{ formatLastBackupDate() }}</span>
           </div>
 
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="font-medium text-gray-900 dark:text-white">Export Data</p>
-              <p class="text-sm text-gray-500 dark:text-gray-400">Download all your data as a backup</p>
+          <div class="space-y-3">
+            <div class="flex items-center justify-between">
+              <div>
+                <p class="font-medium text-gray-900 dark:text-white">Export Data</p>
+                <p class="text-sm text-gray-500 dark:text-gray-400">Save every account, transaction, budget and goal to a backup file</p>
+              </div>
+              <button
+                @click="exportData"
+                :disabled="isBackupLoading"
+                :class="[
+                  'px-4 py-2 text-white rounded-lg transition-colors disabled:opacity-50',
+                  backupOverdue ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-blue-600 hover:bg-blue-700'
+                ]"
+              >
+                {{ isBackupLoading ? 'Working...' : 'Export' }}
+              </button>
             </div>
-            <button
-              @click="exportData"
-              :disabled="isBackupLoading"
-              :class="[
-                'px-4 py-2 text-white rounded-lg transition-colors disabled:opacity-50',
-                backupOverdue ? 'bg-yellow-600 hover:bg-yellow-700' : 'bg-blue-600 hover:bg-blue-700'
-              ]"
+
+            <label class="flex items-center gap-2 text-sm text-gray-900 dark:text-white">
+              <input
+                v-model="protectBackup"
+                type="checkbox"
+                class="w-4 h-4 rounded-sm border-gray-300 dark:border-gray-600"
+              />
+              Protect the backup with a password
+            </label>
+            <div v-if="protectBackup" class="space-y-2">
+              <input
+                v-model="backupPassword"
+                type="password"
+                autocomplete="new-password"
+                placeholder="Backup password"
+                aria-label="Backup password"
+                class="w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+              />
+              <input
+                v-model="backupPasswordConfirm"
+                type="password"
+                autocomplete="new-password"
+                placeholder="Type it again"
+                aria-label="Confirm backup password"
+                class="w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+              />
+              <p class="text-xs text-gray-500 dark:text-gray-400">{{ PASSWORD_WARNING }}</p>
+            </div>
+            <p
+              v-else
+              class="px-3 py-2 rounded-lg text-xs bg-yellow-50 dark:bg-yellow-900/20 text-yellow-800 dark:text-yellow-200"
             >
-              {{ isBackupLoading ? 'Exporting...' : 'Export' }}
-            </button>
+              {{ PLAINTEXT_WARNING }}
+            </p>
+
+            <details class="text-xs text-gray-500 dark:text-gray-400">
+              <summary class="cursor-pointer">What a backup does not include</summary>
+              <p class="mt-2">{{ NEVER_RESTORED }}</p>
+            </details>
           </div>
           <div class="flex items-center justify-between">
             <div>
               <p class="font-medium text-gray-900 dark:text-white">Import Data</p>
-              <p class="text-sm text-gray-500 dark:text-gray-400">Restore from a previous backup</p>
+              <p class="text-sm text-gray-500 dark:text-gray-400">
+                Restore from a backup. Into an empty budget it makes an exact copy; into one with data it adds only what is missing. You will see which before anything changes.
+              </p>
             </div>
             <button
               @click="importData"
-              :disabled="isBackupLoading"
+              :disabled="isBackupLoading || restorePath !== null"
               class="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors disabled:opacity-50"
             >
-              {{ isBackupLoading ? 'Importing...' : 'Import' }}
+              Import
             </button>
           </div>
+          <BackupRestoreDialog :path="restorePath" @close="restorePath = null" @restored="onRestored" />
 
           <!-- Backup reminder settings -->
           <div class="pt-4 border-t border-gray-200 dark:border-gray-700">

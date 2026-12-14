@@ -1,0 +1,84 @@
+{
+  "metadata": {
+    "version": "1.0",
+    "created_at": "2026-06-10T09:00:00+00:00",
+    "app_version": "1.0.0",
+    "account_count": 2,
+    "transaction_count": 2,
+    "category_count": 0
+  },
+  "accounts": [
+    {
+      "id": "acc-zero-opening",
+      "name": "Everyday",
+      "account_type": "checking",
+      "starting_balance": "0",
+      "balance": "100.00",
+      "currency": "USD",
+      "institution": null,
+      "account_number_last4": null,
+      "is_active": true,
+      "created_at": "2026-06-01T08:00:00+00:00",
+      "updated_at": "2026-06-01T08:00:00+00:00"
+    },
+    {
+      "id": "acc-pre-008",
+      "name": "Old savings",
+      "account_type": "savings",
+      "balance": "500.00",
+      "currency": "USD",
+      "institution": null,
+      "account_number_last4": null,
+      "is_active": true,
+      "created_at": "2026-05-01T08:00:00+00:00",
+      "updated_at": "2026-05-01T08:00:00+00:00"
+    }
+  ],
+  "transactions": [
+    {
+      "id": "tx-salary",
+      "account_id": "acc-zero-opening",
+      "transaction_type": "income",
+      "amount": "100.00",
+      "date": "2026-06-05",
+      "description": "Salary",
+      "category_id": "cat_income_salary",
+      "payee": null,
+      "notes": null,
+      "status": "cleared",
+      "is_split": false,
+      "parent_transaction_id": null,
+      "recurring_id": null,
+      "transfer_account_id": null,
+      "transfer_pair_id": null,
+      "imported_id": null,
+      "created_at": "2026-06-05T08:00:00+00:00",
+      "updated_at": "2026-06-05T08:00:00+00:00"
+    },
+    {
+      "id": "tx-fee",
+      "account_id": "acc-pre-008",
+      "transaction_type": "expense",
+      "amount": "20.00",
+      "date": "2026-06-06",
+      "description": "Account fee",
+      "category_id": null,
+      "payee": null,
+      "notes": null,
+      "status": "cleared",
+      "is_split": false,
+      "parent_transaction_id": null,
+      "recurring_id": null,
+      "transfer_account_id": null,
+      "transfer_pair_id": null,
+      "imported_id": null,
+      "created_at": "2026-06-06T08:00:00+00:00",
+      "updated_at": "2026-06-06T08:00:00+00:00"
+    }
+  ],
+  "categories": [],
+  "budgets": [],
+  "recurring": [],
+  "goals": [],
+  "category_rules": []
+}
