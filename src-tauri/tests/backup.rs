@@ -717,3 +717,25 @@ fn encrypted_backups_round_trip_and_refuse_wrong_passwords_and_tampering() {
     assert_eq!(report.counts("transactions").added, 1);
     assert_eq!(get_balance(&dst, &checking), dec("58.00"));
 }
+
+/// The sample budget shipped in `sample-data/` is the first backup most people
+/// restore, to look around before entering their own. It is a 1.0-format file,
+/// so it also guards the older format against the stricter reference checks.
+#[test]
+fn the_shipped_sample_budget_restores_into_a_fresh_budget() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sample-data/demo-backup.json");
+    let dst = Database::in_memory().unwrap();
+    let report = import_backup_from_file(&dst, &path).expect("the sample budget must restore");
+    assert!(!report.dry_run);
+
+    // Counted from the file itself, so the test cannot drift from the data.
+    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let in_file = |kind: &str| file[kind].as_array().unwrap().len();
+    assert_eq!(all_accounts(&dst).len(), in_file("accounts"));
+    assert_eq!(every_transaction(&dst).len(), in_file("transactions"));
+    assert_eq!(
+        file["metadata"]["transaction_count"].as_u64().unwrap() as usize,
+        in_file("transactions"),
+        "the sample file's own count is out of date"
+    );
+}
