@@ -125,6 +125,7 @@ pub fn run() {
             // Backup
             commands::export_backup,
             commands::import_backup,
+            commands::preview_backup_import,
             commands::get_backup_info,
             commands::get_default_backup_path,
             // App Settings (secure storage)

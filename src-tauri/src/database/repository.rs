@@ -1121,3 +1121,184 @@ pub fn delete_setting(conn: &Connection, key: &str) -> DbResult<()> {
     conn.execute("DELETE FROM app_settings WHERE key = ?1", [key])?;
     Ok(())
 }
+
+// Backup support
+//
+// A backup has to hold every record other records depend on, whatever its
+// status, so these read inactive, paused, completed and cancelled rows as
+// well. The ordinary list functions above stay as they are: screens want only
+// what is in use.
+//
+// Where a per-id getter already exists, the listing reads ids here and then
+// asks that getter for each row. That keeps a single column list per table,
+// so a column added later reaches backups without anyone remembering to add
+// it here too. Unlike the screen lists, a row that cannot be read is an error
+// rather than quietly left out: a backup that silently drops a record is
+// worse than one that refuses.
+
+fn ids_in(conn: &Connection, sql: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+fn every<T>(
+    conn: &Connection,
+    sql: &str,
+    get: impl Fn(&Connection, &str) -> DbResult<T>,
+) -> DbResult<Vec<T>> {
+    ids_in(conn, sql)?
+        .iter()
+        .map(|id| get(conn, id))
+        .collect()
+}
+
+/// Every account, active or not, with its derived balance.
+pub fn get_all_accounts_including_inactive(conn: &Connection) -> DbResult<Vec<Account>> {
+    every(conn, "SELECT id FROM accounts ORDER BY created_at, id", get_account)
+}
+
+/// Every category, active or not.
+pub fn get_all_categories_including_inactive(conn: &Connection) -> DbResult<Vec<Category>> {
+    every(conn, "SELECT id FROM categories ORDER BY created_at, id", get_category)
+}
+
+/// Every transaction, oldest first, including split parents and children and
+/// both halves of every transfer.
+pub fn get_all_transactions_including_children(conn: &Connection) -> DbResult<Vec<Transaction>> {
+    every(
+        conn,
+        "SELECT id FROM transactions ORDER BY created_at, id",
+        get_transaction,
+    )
+}
+
+/// Every budget, active or not.
+pub fn get_all_budgets_including_inactive(conn: &Connection) -> DbResult<Vec<Budget>> {
+    every(conn, "SELECT id FROM budgets ORDER BY created_at, id", get_budget)
+}
+
+/// Every recurring transaction, active or not.
+pub fn get_all_recurring_including_inactive(
+    conn: &Connection,
+) -> DbResult<Vec<RecurringTransaction>> {
+    every(
+        conn,
+        "SELECT id FROM recurring_transactions ORDER BY created_at, id",
+        get_recurring_by_id,
+    )
+}
+
+/// Every savings goal, whatever its status.
+pub fn get_all_goals_any_status(conn: &Connection) -> DbResult<Vec<SavingsGoal>> {
+    every(conn, "SELECT id FROM savings_goals ORDER BY created_at, id", get_goal)
+}
+
+pub fn create_goal_contribution(conn: &Connection, contribution: &GoalContribution) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO goal_contributions (id, goal_id, amount, date, notes, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            contribution.id,
+            contribution.goal_id,
+            contribution.amount.to_string(),
+            contribution.date.format("%Y-%m-%d").to_string(),
+            contribution.notes,
+            contribution.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_all_goal_contributions(conn: &Connection) -> DbResult<Vec<GoalContribution>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, goal_id, amount, date, notes, created_at
+         FROM goal_contributions ORDER BY created_at, id",
+    )?;
+    let contributions = stmt
+        .query_map([], |row| {
+            Ok(GoalContribution {
+                id: row.get(0)?,
+                goal_id: row.get(1)?,
+                amount: parse_decimal(&row.get::<_, String>(2)?),
+                date: parse_date(&row.get::<_, String>(3)?),
+                notes: row.get(4)?,
+                created_at: parse_datetime(&row.get::<_, String>(5)?),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(contributions)
+}
+
+/// Every category rule, with whether a person made it.
+///
+/// The flag is not part of [`CategoryRule`], but it decides which rules the
+/// Settings screen lists and lets people delete, so a restore has to keep it.
+pub fn get_all_category_rules_with_origin(
+    conn: &Connection,
+) -> DbResult<Vec<(CategoryRule, bool)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, category_id, pattern, field, is_regex, priority, created_at, is_user_created
+         FROM category_rules ORDER BY created_at, id",
+    )?;
+    let rules = stmt
+        .query_map([], |row| {
+            Ok((
+                CategoryRule {
+                    id: row.get(0)?,
+                    category_id: row.get(1)?,
+                    pattern: row.get(2)?,
+                    field: row.get(3)?,
+                    is_regex: row.get::<_, i32>(4)? == 1,
+                    priority: row.get(5)?,
+                    created_at: parse_datetime(&row.get::<_, String>(6)?),
+                },
+                row.get::<_, i32>(7)? == 1,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rules)
+}
+
+pub fn create_category_rule_with_origin(
+    conn: &Connection,
+    rule: &CategoryRule,
+    is_user_created: bool,
+) -> DbResult<()> {
+    create_category_rule(conn, rule)?;
+    if is_user_created {
+        conn.execute(
+            "UPDATE category_rules SET is_user_created = 1 WHERE id = ?1",
+            [&rule.id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Write every column of a category over the row with the same id, timestamps
+/// included.
+///
+/// Only a restore into an empty budget uses this, to replace a built-in
+/// category the app seeded on first start with the backup's copy of it, which
+/// may have been renamed, recoloured or switched off.
+pub fn overwrite_category(conn: &Connection, category: &Category) -> DbResult<()> {
+    conn.execute(
+        "UPDATE categories SET name = ?1, category_type = ?2, color = ?3, icon = ?4, parent_id = ?5,
+         is_system = ?6, is_active = ?7, created_at = ?8, updated_at = ?9 WHERE id = ?10",
+        params![
+            category.name,
+            category.category_type.as_str(),
+            category.color,
+            category.icon,
+            category.parent_id,
+            category.is_system as i32,
+            category.is_active as i32,
+            category.created_at.to_rfc3339(),
+            category.updated_at.to_rfc3339(),
+            category.id,
+        ],
+    )?;
+    Ok(())
+}

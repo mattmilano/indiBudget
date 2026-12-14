@@ -1762,36 +1762,62 @@ pub fn change_encryption_password(
 }
 
 // Backup Commands
+//
+// `password` is optional: given, the file is encrypted with it; left out, the
+// file is plain JSON that anyone holding it can read, which Settings says
+// before the person exports.
 #[tauri::command]
 pub fn export_backup(
     state: State<AppState>,
     path: String,
+    password: Option<String>,
 ) -> Result<services::backup::BackupMetadata, String> {
     let path_buf = validate_write_path(&path)?;
 
-    with_db(&state, |db| {
-        services::backup::export_backup_to_file(db, &path_buf)
-            .map_err(|e| crate::database::DatabaseError::Other(e.to_string()))
+    with_db_str(&state, |db| {
+        services::backup::export_backup_to_file_with_password(db, &path_buf, password.as_deref())
+            .map_err(|e| e.to_string())
     })
 }
 
+/// Restore a backup file. Returns what was actually added and skipped.
 #[tauri::command]
 pub fn import_backup(
     state: State<AppState>,
     path: String,
-) -> Result<services::backup::BackupMetadata, String> {
+    password: Option<String>,
+) -> Result<services::backup::RestoreReport, String> {
     let path_buf = validate_path(&path)?;
 
-    with_db(&state, |db| {
-        services::backup::import_backup_from_file(db, &path_buf)
-            .map_err(|e| crate::database::DatabaseError::Other(e.to_string()))
+    with_db_str(&state, |db| {
+        services::backup::import_backup_from_file_with_password(db, &path_buf, password.as_deref())
+            .map_err(|e| e.to_string())
     })
 }
 
+/// What restoring a backup file would do, so the person can confirm knowing
+/// whether it will make an exact copy or add to what is already here.
+/// Nothing is changed.
 #[tauri::command]
-pub fn get_backup_info(path: String) -> Result<services::backup::BackupMetadata, String> {
+pub fn preview_backup_import(
+    state: State<AppState>,
+    path: String,
+    password: Option<String>,
+) -> Result<services::backup::RestoreReport, String> {
     let path_buf = validate_path(&path)?;
-    services::backup::get_backup_info(&path_buf).map_err(|e| e.to_string())
+
+    with_db_str(&state, |db| {
+        services::backup::preview_import_from_file(db, &path_buf, password.as_deref())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Whether a backup file is password-protected, and what an unprotected one
+/// holds. Reads no password and changes nothing.
+#[tauri::command]
+pub fn get_backup_info(path: String) -> Result<services::backup::BackupFileInfo, String> {
+    let path_buf = validate_path(&path)?;
+    services::backup::inspect_backup_file(&path_buf).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
