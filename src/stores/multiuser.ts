@@ -121,6 +121,26 @@ export const useMultiUserStore = defineStore('multiuser', () => {
   /** Set when the host restarted or we fell too far behind. */
   const needsFullRefresh = ref(false);
 
+  /**
+   * Bumped whenever whose budget is on screen, or what this person may see of
+   * it, changes: signing in to a host, disconnecting, losing the connection,
+   * someone's access changing, or the host starting over.
+   *
+   * Stores holding financial data watch it and clear what they hold, and drop
+   * the reply to any request sent under an earlier value — a slow answer from
+   * the old session must not repopulate the screen after access was narrowed:
+   *
+   * ```ts
+   * const epoch = multiuser.sessionEpoch;
+   * const rows = await api.getAccounts();
+   * if (epoch !== multiuser.sessionEpoch) return; // from a previous session
+   * ```
+   */
+  const sessionEpoch = ref(0);
+  function newSession() {
+    sessionEpoch.value += 1;
+  }
+
   let mark: Mark | null = null;
   let beat: ReturnType<typeof setInterval> | null = null;
 
@@ -136,8 +156,17 @@ export const useMultiUserStore = defineStore('multiuser', () => {
   }
 
   async function refreshStatus() {
+    const before = status.value;
     status.value = await invokeLocal<HostingStatus>('hosting_status');
     setConnectedToHost(status.value.connected);
+    if (
+      before.connected !== status.value.connected ||
+      before.signed_in_as !== status.value.signed_in_as ||
+      before.connected_to !== status.value.connected_to ||
+      before.lost !== status.value.lost
+    ) {
+      newSession();
+    }
   }
 
   /** Listen for a couple of seconds for computers hosting a budget nearby. */
@@ -203,6 +232,7 @@ export const useMultiUserStore = defineStore('multiuser', () => {
     try {
       status.value = await invokeLocal<HostingStatus>('connect_to_host', { request });
       setConnectedToHost(true);
+      newSession();
       needsFullRefresh.value = true;
       startBeat();
     } catch (e) {
@@ -214,12 +244,14 @@ export const useMultiUserStore = defineStore('multiuser', () => {
   async function forgetSavedHost() {
     status.value = await invokeLocal<HostingStatus>('forget_saved_host');
     setConnectedToHost(false);
+    newSession();
     stopBeat();
   }
 
   async function disconnect() {
     status.value = await invokeLocal<HostingStatus>('disconnect_from_host');
     setConnectedToHost(false);
+    newSession();
     stopBeat();
   }
 
@@ -248,6 +280,7 @@ export const useMultiUserStore = defineStore('multiuser', () => {
         // Someone's access moved. What this window may see could have
         // shifted, so everything on screen is re-read.
         peopleTick.value += 1;
+        newSession();
         changeTick.value += 1;
         break;
     }
@@ -290,6 +323,7 @@ export const useMultiUserStore = defineStore('multiuser', () => {
         // The host restarted, or we were away too long. Both arrive here, and
         // both are answered the same way: forget the badges and re-read.
         busy.value = {};
+        newSession();
         needsFullRefresh.value = true;
         changeTick.value += 1;
         return;
@@ -347,6 +381,7 @@ export const useMultiUserStore = defineStore('multiuser', () => {
     changeTick,
     peopleTick,
     needsFullRefresh,
+    sessionEpoch,
     isSharing,
     isClosed,
     holderOf,
