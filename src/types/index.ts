@@ -57,7 +57,11 @@ export interface Transaction {
    * someone else made in the meantime is refused rather than overwritten.
    */
   row_version: number;
+  /** Each side of a transfer: whether money leaves this account or arrives. */
+  transfer_direction?: TransferDirection | null;
 }
+
+export type TransferDirection = 'out' | 'in';
 
 export interface CreateTransactionRequest {
   account_id: string;
@@ -83,6 +87,35 @@ export interface TransactionFilter {
   max_amount?: string;
   search_text?: string;
   status?: TransactionStatus[];
+  /** Only rows with no category. */
+  uncategorized?: boolean;
+  /** Let `search_text` match notes as well as description and payee. */
+  search_notes?: boolean;
+}
+
+/** Income, expenses and net under the posted rule, as decimal strings. */
+export interface PostedTotals {
+  income: string;
+  expenses: string;
+  net: string;
+}
+
+/** One page of the Transactions list; the counts and totals cover every match. */
+export interface TransactionPage {
+  rows: Transaction[];
+  total_count: number;
+  uncategorized_count: number;
+  totals: PostedTotals;
+  offset: number;
+  limit: number;
+}
+
+/** Matches `MAX_PAGE_ROWS` in the Rust models: the host never sends more. */
+export const MAX_PAGE_ROWS = 500;
+
+export interface SplitResult {
+  parent: Transaction;
+  parts: Transaction[];
 }
 
 export interface CreateTransferRequest {
@@ -165,6 +198,8 @@ export interface BudgetStatus {
   period_start: string;
   period_end: string;
   is_over_budget: boolean;
+  /** Unspent money brought forward from earlier periods, when rollover is on. */
+  rolled_over?: string;
 }
 
 export interface RecurringTransaction {

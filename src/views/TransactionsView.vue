@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, watch, nextTick } from 'vue';
+import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue';
 import { useTransactionsStore, useAccountsStore, useCategoriesStore } from '../stores';
-import type { CreateTransactionRequest, TransactionType, AutoCategorizeResult, BatchCategorizeResult, UserCategoryRule, Transaction, SplitPart } from '../types';
+import { useMultiUserStore } from '../stores/multiuser';
+import type { CreateTransactionRequest, TransactionType, AutoCategorizeResult, BatchCategorizeResult, UserCategoryRule, Transaction, SplitPart, TransactionFilter } from '../types';
+import { MAX_PAGE_ROWS } from '../types';
+import { parseMoney } from '../utils/money';
 import { format, startOfMonth, endOfMonth, startOfQuarter, endOfQuarter, startOfYear, endOfYear, subMonths, subYears } from 'date-fns';
 import * as api from '../services/api';
 import SplitTransactionModal from '../components/SplitTransactionModal.vue';
@@ -21,6 +24,7 @@ function waitForPaint(): Promise<void> {
 const transactionsStore = useTransactionsStore();
 const accountsStore = useAccountsStore();
 const categoriesStore = useCategoriesStore();
+const multiuser = useMultiUserStore();
 
 const showAddModal = ref(false);
 const showCategorizeResultModal = ref(false);
@@ -121,54 +125,56 @@ const newTransaction = ref<CreateTransactionRequest>({
   notes: undefined,
 });
 
-const filteredTransactions = computed(() => {
-  let result = transactionsStore.sortedTransactions;
-
-  // Apply date range filter
-  if (dateRange.value.start) {
-    result = result.filter(t => t.date >= dateRange.value.start);
+// The filters as the host understands them. Filtering, counting and the
+// summary all happen on the host, so that only the page on screen travels:
+// a whole budget's rows can be more than one message to another computer may
+// carry.
+const activeFilter = computed<TransactionFilter>(() => {
+  const filter: TransactionFilter = {};
+  if (dateRange.value.start) filter.start_date = dateRange.value.start;
+  if (dateRange.value.end) filter.end_date = dateRange.value.end;
+  const search = debouncedSearch.value.trim();
+  if (search) {
+    filter.search_text = search;
+    filter.search_notes = true;
   }
-  if (dateRange.value.end) {
-    result = result.filter(t => t.date <= dateRange.value.end);
-  }
-
-  if (searchQuery.value) {
-    const query = searchQuery.value.toLowerCase();
-    result = result.filter(
-      t =>
-        t.description.toLowerCase().includes(query) ||
-        t.payee?.toLowerCase().includes(query) ||
-        t.notes?.toLowerCase().includes(query)
-    );
-  }
-
-  if (filterAccountId.value) {
-    result = result.filter(t => t.account_id === filterAccountId.value);
-  }
-
-  if (filterCategoryId.value) {
-    if (filterCategoryId.value === '__uncategorized__') {
-      result = result.filter(t => !t.category_id);
-    } else {
-      result = result.filter(t => t.category_id === filterCategoryId.value);
-    }
-  }
-
-  if (filterType.value) {
-    result = result.filter(t => t.transaction_type === filterType.value);
-  }
-
-  return result;
+  if (filterAccountId.value) filter.account_ids = [filterAccountId.value];
+  if (filterCategoryId.value === '__uncategorized__') filter.uncategorized = true;
+  else if (filterCategoryId.value) filter.category_ids = [filterCategoryId.value];
+  if (filterType.value) filter.transaction_types = [filterType.value];
+  return filter;
 });
+
+// Typing in the search box asks the host once the person pauses, not once a
+// key.
+const debouncedSearch = ref('');
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+watch(searchQuery, (value) => {
+  if (searchTimer) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    debouncedSearch.value = value;
+  }, 250);
+});
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer);
+  if (previewTimer) clearTimeout(previewTimer);
+});
+
+const totalCount = computed(() => transactionsStore.pageTotalCount);
 
 // Pagination computed properties
-const totalPages = computed(() => Math.ceil(filteredTransactions.value.length / pageSize.value));
+const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSize.value)));
 
-const paginatedTransactions = computed(() => {
-  const start = (currentPage.value - 1) * pageSize.value;
-  const end = start + pageSize.value;
-  return filteredTransactions.value.slice(start, end);
-});
+function loadPage(options: { quietly?: boolean } = {}) {
+  return transactionsStore.fetchPage(
+    {
+      filter: activeFilter.value,
+      offset: (currentPage.value - 1) * pageSize.value,
+      limit: pageSize.value,
+    },
+    options
+  );
+}
 
 const goToPage = (page: number) => {
   if (page >= 1 && page <= totalPages.value) {
@@ -178,41 +184,85 @@ const goToPage = (page: number) => {
   }
 };
 
-// Reset pagination when filters change
-watch([searchQuery, filterAccountId, filterCategoryId, filterType, datePreset, customStartDate, customEndDate, pageSize], () => {
-  currentPage.value = 1;
+// A new filter starts again from the first page.
+watch([activeFilter, pageSize], () => {
+  if (currentPage.value !== 1) currentPage.value = 1;
+  else void loadPage();
 });
+watch(currentPage, () => void loadPage());
 
-// Summary stats for filtered transactions
-const transactionSummary = computed(() => {
-  let income = 0;
-  let expenses = 0;
-
-  for (const tx of filteredTransactions.value) {
-    const amount = parseFloat(tx.amount) || 0;
-    if (tx.transaction_type === 'income') {
-      income += amount;
-    } else if (tx.transaction_type === 'expense') {
-      expenses += amount;
-    }
+// Someone else changed something, or the host asked everyone to re-read:
+// fetch the page on screen again. Quietly, so the list stays put and any form
+// open on top of it — a new transaction, a split, a batch — keeps what the
+// person has typed.
+watch(
+  () => multiuser.changeTick,
+  () => void transactionsStore.refreshPage()
+);
+watch(
+  () => multiuser.needsFullRefresh,
+  (needed) => {
+    if (!needed) return;
+    void accountsStore.fetchAccounts();
+    void categoriesStore.fetchCategories();
+    void transactionsStore.refreshPage();
   }
+);
+// A new session has already emptied the store; fill it again for whoever is
+// signed in now.
+watch(
+  () => multiuser.sessionEpoch,
+  () => void loadPage()
+);
 
-  return {
-    count: filteredTransactions.value.length,
-    income,
-    expenses,
-    net: income - expenses,
-  };
-});
+// Summary stats for every matching transaction, worked out by the host under
+// the posted rule: a split counted once, a void not at all.
+const transactionSummary = computed(() => ({
+  count: totalCount.value,
+  income: transactionsStore.pageTotals.income,
+  expenses: transactionsStore.pageTotals.expenses,
+  net: transactionsStore.pageTotals.net,
+}));
 
 const formatCurrency = (value: string | number) => {
-  const num = typeof value === 'string' ? parseFloat(value) : value;
+  const num = parseMoney(value).toNumber();
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(num || 0);
 };
 
+const isNegative = (value: string) => parseMoney(value).isNegative();
+
+/**
+ * Every row matching the filters, fetched a page at a time so that no single
+ * message has to carry them all. Gives up, rather than export a mixture, if
+ * the session changes part-way.
+ */
+async function fetchAllMatching(): Promise<Transaction[]> {
+  const epoch = multiuser.sessionEpoch;
+  const filter = activeFilter.value;
+  const rows: Transaction[] = [];
+  for (;;) {
+    const result = await api.getTransactionsPage(filter, rows.length, MAX_PAGE_ROWS);
+    if (epoch !== multiuser.sessionEpoch) throw new Error('The budget on screen changed during the export.');
+    rows.push(...result.rows);
+    if (result.rows.length === 0 || rows.length >= result.total_count) return rows;
+  }
+}
+
 // CSV Export function
-function exportToCSV() {
-  const transactions = filteredTransactions.value;
+const exporting = ref(false);
+async function exportToCSV() {
+  if (exporting.value) return;
+  exporting.value = true;
+  let transactions: Transaction[];
+  try {
+    transactions = await fetchAllMatching();
+  } catch (e) {
+    console.error('Failed to export transactions:', e);
+    alert(`The export could not be made: ${e}`);
+    return;
+  } finally {
+    exporting.value = false;
+  }
   if (transactions.length === 0) {
     alert('No transactions to export.');
     return;
@@ -278,6 +328,7 @@ async function handleSubmit() {
     await transactionsStore.createTransaction(newTransaction.value);
     showAddModal.value = false;
     resetForm();
+    await loadPage({ quietly: true });
   } catch (e) {
     console.error('Failed to create transaction:', e);
   }
@@ -305,6 +356,8 @@ async function handleDeleteConfirm() {
   if (transactionToDelete.value) {
     await transactionsStore.deleteTransaction(transactionToDelete.value.id);
     transactionToDelete.value = null;
+    // A deleted split or transfer takes other rows with it, and the totals move.
+    await loadPage({ quietly: true });
   }
 }
 
@@ -320,13 +373,17 @@ async function handleSplitSave(parts: SplitPart[]) {
 
   splittingTransaction.value = true;
   try {
-    await api.createSplitTransaction(selectedTransaction.value.id, parts);
-    await transactionsStore.fetchTransactions({});
+    await api.createSplitTransaction(
+      selectedTransaction.value.id,
+      parts,
+      selectedTransaction.value.row_version
+    );
+    await loadPage({ quietly: true });
     showSplitModal.value = false;
     selectedTransaction.value = null;
   } catch (e) {
     console.error('Failed to split transaction:', e);
-    alert('Failed to split transaction.');
+    alert(`The transaction was not split, and nothing was changed. ${e}`);
   } finally {
     splittingTransaction.value = false;
   }
@@ -337,11 +394,11 @@ async function unsplitTransaction(tx: Transaction) {
   if (!confirm('This will remove the split and delete all split parts. Continue?')) return;
 
   try {
-    await api.unsplitTransaction(tx.id);
-    await transactionsStore.fetchTransactions({});
+    await api.unsplitTransaction(tx.id, tx.row_version);
+    await loadPage({ quietly: true });
   } catch (e) {
     console.error('Failed to unsplit transaction:', e);
-    alert('Failed to unsplit transaction.');
+    alert(`The split was not removed, and nothing was changed. ${e}`);
   }
 }
 
@@ -354,7 +411,7 @@ async function autoCategorize() {
     categorizeResult.value = result;
     if (result.total_categorized > 0) {
       // Refresh transactions to show updated categories
-      await transactionsStore.fetchTransactions();
+      await loadPage({ quietly: true });
       showCategorizeResultModal.value = true;
     } else {
       alert('All transactions are already categorized. Nothing to do!');
@@ -367,22 +424,38 @@ async function autoCategorize() {
   }
 }
 
-const uncategorizedCount = computed(() => {
-  return filteredTransactions.value.filter(t => !t.category_id).length;
-});
+const uncategorizedCount = computed(() => transactionsStore.pageUncategorizedCount);
 
-// Preview matching transactions for batch categorization
-const batchPreviewTransactions = computed(() => {
-  if (!batchKeyword.value.trim()) return [];
-  const keyword = batchKeyword.value.toLowerCase();
-  return transactionsStore.sortedTransactions.filter(t => {
-    // Check uncategorized filter
-    if (batchUncategorizedOnly.value && t.category_id) return false;
-    // Check keyword match
-    const descMatch = t.description.toLowerCase().includes(keyword);
-    const payeeMatch = t.payee?.toLowerCase().includes(keyword) || false;
-    return descMatch || payeeMatch;
-  });
+// Preview matching transactions for batch categorization. Asked of the host,
+// which matches description and payee exactly as the batch itself will, over
+// every transaction rather than only the page on screen.
+const batchPreview = ref<{ rows: Transaction[]; count: number }>({ rows: [], count: 0 });
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
+let previewRequest = 0;
+watch([batchKeyword, batchUncategorizedOnly, () => multiuser.sessionEpoch], () => {
+  if (previewTimer) clearTimeout(previewTimer);
+  const keyword = batchKeyword.value.trim();
+  const request = ++previewRequest;
+  if (!keyword) {
+    batchPreview.value = { rows: [], count: 0 };
+    return;
+  }
+  previewTimer = setTimeout(async () => {
+    const epoch = multiuser.sessionEpoch;
+    try {
+      const result = await api.getTransactionsPage(
+        { search_text: keyword, uncategorized: batchUncategorizedOnly.value || undefined },
+        0,
+        10
+      );
+      if (request !== previewRequest || epoch !== multiuser.sessionEpoch) return;
+      batchPreview.value = { rows: result.rows, count: result.total_count };
+    } catch (e) {
+      if (request !== previewRequest) return;
+      console.error('Failed to preview batch categorization:', e);
+      batchPreview.value = { rows: [], count: 0 };
+    }
+  }, 250);
 });
 
 async function executeBatchCategorize() {
@@ -404,7 +477,7 @@ async function executeBatchCategorize() {
 
     if (result.total_updated > 0) {
       // Refresh transactions to show updated categories
-      await transactionsStore.fetchTransactions({});
+      await loadPage({ quietly: true });
       const ruleMsg = result.rule_saved
         ? '\n\nThis keyword has been saved and will be used to automatically categorize future imports.'
         : '';
@@ -467,9 +540,7 @@ onMounted(async () => {
   await Promise.all([
     accountsStore.fetchAccounts(),
     categoriesStore.fetchCategories(),
-    // Explicitly pass empty filter to fetch ALL transactions
-    // (Dashboard may have set a month filter that we need to clear)
-    transactionsStore.fetchTransactions({}),
+    loadPage(),
   ]);
   if (accountsStore.accounts.length > 0) {
     newTransaction.value.account_id = accountsStore.accounts[0].id;
@@ -484,6 +555,7 @@ onMounted(async () => {
       <div class="flex gap-3">
         <button
           @click="exportToCSV"
+          :disabled="exporting"
           class="px-4 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors flex items-center gap-2"
           title="Export filtered transactions to CSV"
         >
@@ -594,7 +666,7 @@ onMounted(async () => {
     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
       <div class="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
         <p class="text-sm text-gray-500 dark:text-gray-400">Transactions</p>
-        <p class="text-2xl font-bold text-gray-900 dark:text-white">{{ transactionSummary.count }}</p>
+        <p class="text-2xl font-bold text-gray-900 dark:text-white">{{ transactionSummary.count.toLocaleString() }}</p>
       </div>
       <div class="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
         <p class="text-sm text-gray-500 dark:text-gray-400">Income</p>
@@ -606,7 +678,7 @@ onMounted(async () => {
       </div>
       <div class="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
         <p class="text-sm text-gray-500 dark:text-gray-400">Net</p>
-        <p :class="['text-2xl font-bold', transactionSummary.net >= 0 ? 'text-green-600' : 'text-red-600']">
+        <p :class="['text-2xl font-bold', isNegative(transactionSummary.net) ? 'text-red-600' : 'text-green-600']">
           {{ formatCurrency(transactionSummary.net) }}
         </p>
       </div>
@@ -654,12 +726,15 @@ onMounted(async () => {
 
     <!-- Transactions List -->
     <div class="bg-white dark:bg-gray-800 rounded-lg shadow-sm">
-      <div v-if="filteredTransactions.length === 0" class="p-8 text-center text-gray-500">
+      <div v-if="transactionsStore.pageLoaded && totalCount === 0" class="p-8 text-center text-gray-500">
         No transactions found for the selected period. Try adjusting your filters or date range.
+      </div>
+      <div v-else-if="transactionsStore.error && !transactionsStore.pageLoaded" class="p-8 text-center text-red-600">
+        {{ transactionsStore.error }}
       </div>
       <div v-else class="divide-y divide-gray-200 dark:divide-gray-700">
         <div
-          v-for="tx in paginatedTransactions"
+          v-for="tx in transactionsStore.page"
           :key="tx.id"
           :class="[
             'p-4 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors',
@@ -750,12 +825,12 @@ onMounted(async () => {
     </div>
 
     <!-- Pagination Controls -->
-    <div v-if="filteredTransactions.length > 0" class="bg-white dark:bg-gray-800 rounded-lg shadow-sm mt-4 p-4">
+    <div v-if="totalCount > 0" class="bg-white dark:bg-gray-800 rounded-lg shadow-sm mt-4 p-4">
       <div class="flex flex-col sm:flex-row items-center justify-between gap-4">
         <!-- Results info -->
         <div class="text-sm text-gray-500 dark:text-gray-400">
-          Showing {{ (currentPage - 1) * pageSize + 1 }} - {{ Math.min(currentPage * pageSize, filteredTransactions.length) }}
-          of {{ filteredTransactions.length.toLocaleString() }} transactions
+          Showing {{ (currentPage - 1) * pageSize + 1 }} - {{ Math.min(currentPage * pageSize, totalCount) }}
+          of {{ totalCount.toLocaleString() }} transactions
         </div>
 
         <!-- Page controls -->
@@ -1033,29 +1108,29 @@ onMounted(async () => {
           <div v-if="batchKeyword.trim()" class="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
             <div class="bg-gray-50 dark:bg-gray-700 px-3 py-2 border-b border-gray-200 dark:border-gray-600">
               <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
-                Preview: {{ batchPreviewTransactions.length }} matching transaction(s)
+                Preview: {{ batchPreview.count }} matching transaction(s)
               </span>
             </div>
             <div class="max-h-48 overflow-y-auto">
-              <div v-if="batchPreviewTransactions.length === 0" class="p-4 text-center text-gray-500 text-sm">
+              <div v-if="batchPreview.count === 0" class="p-4 text-center text-gray-500 text-sm">
                 No matching transactions found.
               </div>
               <div v-else>
                 <div
-                  v-for="tx in batchPreviewTransactions.slice(0, 10)"
+                  v-for="tx in batchPreview.rows"
                   :key="tx.id"
                   class="px-3 py-2 border-b border-gray-100 dark:border-gray-700 last:border-0 text-sm"
                 >
                   <div class="flex justify-between items-center">
                     <span class="text-gray-900 dark:text-white truncate">{{ tx.description }}</span>
                     <span :class="tx.transaction_type === 'income' ? 'text-green-600' : 'text-red-600'">
-                      {{ tx.transaction_type === 'income' ? '+' : '-' }}${{ parseFloat(tx.amount).toFixed(2) }}
+                      {{ tx.transaction_type === 'income' ? '+' : '-' }}{{ formatCurrency(tx.amount) }}
                     </span>
                   </div>
                   <div class="text-xs text-gray-500">{{ tx.date }}</div>
                 </div>
-                <div v-if="batchPreviewTransactions.length > 10" class="px-3 py-2 text-center text-sm text-gray-500">
-                  ... and {{ batchPreviewTransactions.length - 10 }} more
+                <div v-if="batchPreview.count > batchPreview.rows.length" class="px-3 py-2 text-center text-sm text-gray-500">
+                  ... and {{ batchPreview.count - batchPreview.rows.length }} more
                 </div>
               </div>
             </div>
@@ -1070,14 +1145,14 @@ onMounted(async () => {
           </button>
           <button
             @click="executeBatchCategorize"
-            :disabled="!batchKeyword.trim() || !batchCategoryId || batchProcessing || batchPreviewTransactions.length === 0"
+            :disabled="!batchKeyword.trim() || !batchCategoryId || batchProcessing || batchPreview.count === 0"
             class="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
           >
             <svg v-if="batchProcessing" class="animate-spin h-4 w-4" fill="none" viewBox="0 0 24 24">
               <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
               <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
             </svg>
-            {{ batchProcessing ? 'Applying...' : `Apply to ${batchPreviewTransactions.length} Transaction(s)` }}
+            {{ batchProcessing ? 'Applying...' : `Apply to ${batchPreview.count} Transaction(s)` }}
           </button>
         </div>
       </div>
@@ -1198,7 +1273,7 @@ onMounted(async () => {
 
     <!-- Loading Overlay for Long Operations -->
     <div
-      v-if="categorizing || transactionsStore.loading"
+      v-if="categorizing || (transactionsStore.pageLoading && !transactionsStore.pageLoaded)"
       class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
     >
       <div class="bg-white dark:bg-gray-800 rounded-xl shadow-2xl p-8 max-w-sm w-full mx-4 text-center">

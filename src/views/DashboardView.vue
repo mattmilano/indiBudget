@@ -3,7 +3,8 @@ import { onMounted, computed, ref } from 'vue';
 import { useAccountsStore, useTransactionsStore, useBudgetsStore, useCalendarStore, useCategoriesStore } from '../stores';
 import { format, startOfMonth, endOfMonth } from 'date-fns';
 import { useRouter } from 'vue-router';
-import { parseMoney, sumMoney, percentage, toNumber } from '../utils/money';
+import { parseMoney, percentage, toNumber } from '../utils/money';
+import { isPosted, postedTotals } from '../utils/posted';
 
 const router = useRouter();
 const accountsStore = useAccountsStore();
@@ -35,20 +36,11 @@ const formatCurrency = (value: number | string) => {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(num);
 };
 
-// Monthly calculations using decimal.js for precision
-const monthlyIncome = computed(() => {
-  const incomeAmounts = transactionsStore.transactions
-    .filter(t => t.transaction_type === 'income')
-    .map(t => t.amount);
-  return toNumber(sumMoney(incomeAmounts));
-});
-
-const monthlyExpenses = computed(() => {
-  const expenseAmounts = transactionsStore.transactions
-    .filter(t => t.transaction_type === 'expense')
-    .map(t => t.amount);
-  return toNumber(sumMoney(expenseAmounts));
-});
+// Monthly calculations using decimal.js for precision, counting only what
+// counts: a split once, through its parts, and a void not at all.
+const monthlyTotals = computed(() => postedTotals(transactionsStore.transactions));
+const monthlyIncome = computed(() => toNumber(monthlyTotals.value.income));
+const monthlyExpenses = computed(() => toNumber(monthlyTotals.value.expenses));
 
 const netSavings = computed(() => monthlyIncome.value - monthlyExpenses.value);
 
@@ -62,7 +54,7 @@ const topCategories = computed(() => {
   const categorySpending: Record<string, { name: string; color: string; amount: number }> = {};
 
   transactionsStore.transactions
-    .filter(t => t.transaction_type === 'expense' && t.category_id)
+    .filter(t => t.transaction_type === 'expense' && t.category_id && isPosted(t))
     .forEach(t => {
       const category = categoriesStore.categoriesById[t.category_id!];
       if (category) {

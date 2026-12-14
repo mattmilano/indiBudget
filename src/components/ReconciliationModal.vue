@@ -5,6 +5,8 @@ import type { Account, Transaction, TransactionStatus } from '../types';
 import * as api from '../services/api';
 import { BoundaryError } from '../lib/rpc';
 import { isDeletedRefusal } from '../composables/useSaveConflict';
+import Decimal from 'decimal.js';
+import { signedAmount } from '../utils/posted';
 
 interface Props {
   show: boolean;
@@ -67,19 +69,16 @@ const reconciledTransactions = computed(() => {
 
 // Calculate balances
 const clearedBalance = computed(() => {
-  let balance = 0;
+  // A split's parts carry its money, and transfers move it in their stored
+  // direction — the same rule the account balance follows.
+  let balance = new Decimal(0);
   for (const tx of accountTransactions.value) {
     const status = localStatuses.value[tx.id] || tx.status;
     if (status === 'cleared' || status === 'reconciled') {
-      const amount = parseFloat(tx.amount) || 0;
-      if (tx.transaction_type === 'income') {
-        balance += amount;
-      } else if (tx.transaction_type === 'expense') {
-        balance -= amount;
-      }
+      balance = balance.plus(signedAmount(tx));
     }
   }
-  return balance;
+  return balance.toNumber();
 });
 
 const targetStatementBalance = computed(() => {
@@ -145,7 +144,7 @@ async function handleReconcile() {
       }
     }
 
-    await transactionsStore.fetchTransactions({});
+    await loadAccountTransactions();
     emit('complete');
   } catch (e) {
     console.error('Failed to reconcile:', e);
@@ -169,7 +168,7 @@ async function handleReconcile() {
 async function reloadTransactions() {
   reloading.value = true;
   try {
-    await transactionsStore.fetchTransactions({});
+    await loadAccountTransactions();
     refusal.value = null;
   } finally {
     reloading.value = false;
@@ -183,10 +182,20 @@ function handleClose() {
 }
 
 // Reset local statuses when modal opens
+/**
+ * This account's transactions, and only its: asking for the whole budget's
+ * rows could be more than one message to the hosting computer may carry.
+ */
+function loadAccountTransactions() {
+  if (!props.account) return Promise.resolve();
+  return transactionsStore.fetchTransactions({ account_ids: [props.account.id] });
+}
+
 watch(() => props.show, (newVal) => {
   if (newVal) {
     localStatuses.value = {};
     statementBalance.value = props.account?.balance || '';
+    void loadAccountTransactions();
   }
 });
 </script>
