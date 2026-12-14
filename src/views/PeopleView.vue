@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askToConfirm } from '../utils/confirm';
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import * as api from '../services/api';
 import type { AccessLevel, Person } from '../services/api';
@@ -223,12 +224,12 @@ function toggleActive(person: Person) {
   );
 }
 
-function remove(person: Person) {
+async function remove(person: Person) {
   if (
-    !window.confirm(
+    !(await askToConfirm(
       `Remove ${person.display_name}? They will be signed out at once and cannot sign in again. ` +
         'What they recorded stays in the budget.'
-    )
+    ))
   )
     return;
   return run(`${person.display_name} was removed.`, () => api.deleteUser(person.id));

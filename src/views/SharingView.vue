@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askToConfirm } from '../utils/confirm';
 import { computed, onMounted, ref } from 'vue';
 import { useMultiUserStore, type FoundHost } from '../stores/multiuser';
 import * as api from '../services/api';
@@ -63,8 +64,8 @@ function signIn() {
   );
 }
 
-function forgetHost() {
-  if (!window.confirm('Forget this host? Joining it again will need a new pairing code.')) return;
+async function forgetHost() {
+  if (!(await askToConfirm('Forget this host? Joining it again will need a new pairing code.'))) return;
   return run('Could not forget the host', () => store.forgetSavedHost());
 }
 

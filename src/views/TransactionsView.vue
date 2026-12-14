@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askToConfirm } from '../utils/confirm';
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue';
 import { useTransactionsStore, useAccountsStore, useCategoriesStore } from '../stores';
 import { useMultiUserStore } from '../stores/multiuser';
@@ -391,7 +392,7 @@ async function handleSplitSave(parts: SplitPart[]) {
 
 async function unsplitTransaction(tx: Transaction) {
   if (!tx.is_split) return;
-  if (!confirm('This will remove the split and delete all split parts. Continue?')) return;
+  if (!(await askToConfirm('This will remove the split and delete all split parts. Continue?'))) return;
 
   try {
     await api.unsplitTransaction(tx.id, tx.row_version);
@@ -520,7 +521,7 @@ async function openRulesModal() {
 }
 
 async function deleteUserRule(ruleId: string) {
-  if (!confirm('Are you sure you want to delete this rule? Future imports will no longer use this categorization.')) {
+  if (!(await askToConfirm('Are you sure you want to delete this rule? Future imports will no longer use this categorization.'))) {
     return;
   }
 

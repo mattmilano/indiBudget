@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askToConfirm } from './utils/confirm';
 import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import UserAgreementModal from './components/UserAgreementModal.vue';
@@ -78,9 +79,9 @@ async function disconnectFromBanner() {
     } else if (banner.value === 'hosting') {
       const who = sharing.status.connected_people.length === 1 ? sharing.status.connected_people[0].person : 'everyone';
       if (
-        !window.confirm(
+        !(await askToConfirm(
           `Disconnect ${who} and stop hosting? Nobody can join this budget again until you start hosting from Sharing.`
-        )
+        ))
       ) {
         return;
       }

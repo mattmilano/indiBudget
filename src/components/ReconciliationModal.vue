@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askToConfirm } from '../utils/confirm';
 import { ref, computed, watch, onMounted } from 'vue';
 import { useTransactionsStore, useCategoriesStore } from '../stores';
 import type { Account, Transaction, TransactionStatus } from '../types';
@@ -116,7 +117,7 @@ function markAllCleared() {
 
 async function handleReconcile() {
   if (!isBalanced.value) {
-    if (!confirm(`The difference is ${formatCurrency(difference.value)}. Continue anyway?`)) {
+    if (!(await askToConfirm(`The difference is ${formatCurrency(difference.value)}. Continue anyway?`))) {
       return;
     }
   }

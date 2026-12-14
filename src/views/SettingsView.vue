@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askToConfirm } from '../utils/confirm';
 import { ref, computed, onMounted, watch, nextTick } from 'vue';
 import { save, open } from '@tauri-apps/plugin-dialog';
 import * as api from '../services/api';
@@ -382,7 +383,7 @@ async function lockEncryption() {
       'Lock indiBudget now? You will be disconnected from the budget on ' +
       `${sharingStatus.connected_to ?? 'the other computer'}, and will need to sign in again after unlocking.`;
   }
-  if (!window.confirm(question)) return;
+  if (!(await askToConfirm(question))) return;
 
   isEncryptionLoading.value = true;
   try {
@@ -580,7 +581,7 @@ async function updateAccountMapping(simplefinAccountId: string, indibudgetAccoun
 }
 
 async function disconnectSimplefin() {
-  if (confirm('Disconnect SimpleFIN? indiBudget will forget its access to your banks on this computer. Transactions already imported stay.')) {
+  if (await askToConfirm('Disconnect SimpleFIN? indiBudget will forget its access to your banks on this computer. Transactions already imported stay.')) {
     clearSimplefinMessages();
     try {
       simplefinStatus.value = await api.simplefinDisconnect();
