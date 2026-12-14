@@ -8,6 +8,7 @@ import EditHoldNotice from '../components/EditHoldNotice.vue';
 import SaveRefusalNotice from '../components/SaveRefusalNotice.vue';
 import { useLease } from '../composables/useLease';
 import { useSaveConflict } from '../composables/useSaveConflict';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 import { format } from 'date-fns';
 
 const accountsStore = useAccountsStore();
@@ -299,6 +300,11 @@ async function executeTransfer() {
 
 onMounted(() => {
   accountsStore.fetchAccounts();
+});
+useLiveRefresh(accountsStore.fetchAccounts, {
+  busy: () =>
+    showAddModal.value || showEditModal.value || showDeleteConfirm.value ||
+    showReconcileModal.value || showTransferModal.value,
 });
 </script>
 

@@ -13,10 +13,20 @@ import {
   LineElement,
   Filler,
 } from 'chart.js';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import * as api from '../services/api';
 import { useAccountsStore } from '../stores';
+import { useMultiUserStore } from '../stores/multiuser';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
+import {
+  loadHistory,
+  netWorthChanges,
+  saveHistory,
+  scopeFor,
+  withSnapshot,
+  type HistoryScope,
+  type NetWorthSnapshot,
+} from '../utils/netWorthHistory';
+import { buildReportPdf } from '../utils/reportPdf';
 import type { SpendingByCategory, MonthlyTrend, CashFlowReport } from '../types';
 import { format, subMonths, subYears, startOfMonth, endOfMonth } from 'date-fns';
 import { parseMoney, sumMoney, percentage, toNumber } from '../utils/money';
@@ -35,21 +45,17 @@ ChartJS.register(
 );
 
 const accountsStore = useAccountsStore();
+const multiuser = useMultiUserStore();
 const loading = ref(false);
 const spendingByCategory = ref<SpendingByCategory[]>([]);
 const monthlyTrends = ref<MonthlyTrend[]>([]);
 const cashFlowReport = ref<CashFlowReport | null>(null);
 const lastYearCashFlow = ref<CashFlowReport | null>(null);
 
-// Net worth history tracking
-interface NetWorthSnapshot {
-  date: string;
-  assets: number;
-  liabilities: number;
-  netWorth: number;
-}
+// Net worth history: one snapshot a day, kept per budget on this computer.
 const netWorthHistory = ref<NetWorthSnapshot[]>([]);
-const NET_WORTH_STORAGE_KEY = 'indibudget_networth_history';
+/** Whose budget is on screen, for filing its history; null when unsure. */
+const netWorthScope = computed(() => scopeFor(multiuser.status));
 
 const selectedPeriod = ref<'month' | 'quarter' | 'year' | 'all'>('month');
 
@@ -230,81 +236,35 @@ const netWorthChartData = computed(() => ({
 }));
 
 // Net worth history functions
-function loadNetWorthHistory() {
+function loadNetWorthHistory(scope: HistoryScope | null) {
+  if (!scope) {
+    netWorthHistory.value = [];
+    return;
+  }
   try {
-    const stored = localStorage.getItem(NET_WORTH_STORAGE_KEY);
-    if (stored) {
-      netWorthHistory.value = JSON.parse(stored);
-    }
+    netWorthHistory.value = loadHistory(localStorage, scope);
   } catch (e) {
     console.error('Failed to load net worth history:', e);
     netWorthHistory.value = [];
   }
 }
 
-function saveNetWorthHistory() {
+function recordNetWorthSnapshot(scope: HistoryScope) {
+  netWorthHistory.value = withSnapshot(netWorthHistory.value, {
+    date: format(new Date(), 'yyyy-MM-dd'),
+    assets: netWorthBreakdown.value.assets,
+    liabilities: netWorthBreakdown.value.liabilities,
+    netWorth: netWorthBreakdown.value.netWorth,
+  });
   try {
-    localStorage.setItem(NET_WORTH_STORAGE_KEY, JSON.stringify(netWorthHistory.value));
+    saveHistory(localStorage, scope, netWorthHistory.value);
   } catch (e) {
     console.error('Failed to save net worth history:', e);
   }
 }
 
-function recordNetWorthSnapshot() {
-  const today = format(new Date(), 'yyyy-MM-dd');
-
-  // Check if we already have a snapshot for today
-  const existingIndex = netWorthHistory.value.findIndex(h => h.date === today);
-
-  const snapshot: NetWorthSnapshot = {
-    date: today,
-    assets: netWorthBreakdown.value.assets,
-    liabilities: netWorthBreakdown.value.liabilities,
-    netWorth: netWorthBreakdown.value.netWorth,
-  };
-
-  if (existingIndex >= 0) {
-    // Update existing snapshot for today
-    netWorthHistory.value[existingIndex] = snapshot;
-  } else {
-    // Add new snapshot
-    netWorthHistory.value.push(snapshot);
-  }
-
-  // Sort by date and keep last 365 days
-  netWorthHistory.value.sort((a, b) => a.date.localeCompare(b.date));
-  if (netWorthHistory.value.length > 365) {
-    netWorthHistory.value = netWorthHistory.value.slice(-365);
-  }
-
-  saveNetWorthHistory();
-}
-
-// Net worth change calculations
-const netWorthChange = computed(() => {
-  if (netWorthHistory.value.length < 2) return null;
-
-  const latest = netWorthHistory.value[netWorthHistory.value.length - 1];
-  const weekAgo = netWorthHistory.value.find(h => {
-    const diff = (new Date(latest.date).getTime() - new Date(h.date).getTime()) / (1000 * 60 * 60 * 24);
-    return diff >= 7;
-  });
-  const monthAgo = netWorthHistory.value.find(h => {
-    const diff = (new Date(latest.date).getTime() - new Date(h.date).getTime()) / (1000 * 60 * 60 * 24);
-    return diff >= 30;
-  });
-
-  return {
-    weekChange: weekAgo ? latest.netWorth - weekAgo.netWorth : null,
-    weekPercent: weekAgo && weekAgo.netWorth !== 0
-      ? ((latest.netWorth - weekAgo.netWorth) / Math.abs(weekAgo.netWorth)) * 100
-      : null,
-    monthChange: monthAgo ? latest.netWorth - monthAgo.netWorth : null,
-    monthPercent: monthAgo && monthAgo.netWorth !== 0
-      ? ((latest.netWorth - monthAgo.netWorth) / Math.abs(monthAgo.netWorth)) * 100
-      : null,
-  };
-});
+// Net worth change against the most recent snapshot on or before each cutoff
+const netWorthChange = computed(() => netWorthChanges(netWorthHistory.value));
 
 // Savings rate analytics
 const savingsRateData = computed(() => {
@@ -488,143 +448,41 @@ function exportToCSV() {
   URL.revokeObjectURL(link.href);
 }
 
-function exportToPDF() {
-  const doc = new jsPDF();
-  const periodLabel = selectedPeriod.value.charAt(0).toUpperCase() + selectedPeriod.value.slice(1);
-  let yPos = 20;
+const exportingPdf = ref(false);
 
-  // Title
-  doc.setFontSize(20);
-  doc.setTextColor(30, 64, 175); // Blue color
-  doc.text('indiBudget Financial Report', 105, yPos, { align: 'center' });
-  yPos += 10;
-
-  // Subtitle
-  doc.setFontSize(12);
-  doc.setTextColor(100, 100, 100);
-  doc.text(`${periodLabel}ly Report: ${periodDates.value.start} to ${periodDates.value.end}`, 105, yPos, { align: 'center' });
-  yPos += 8;
-  doc.text(`Generated: ${format(new Date(), 'MMMM d, yyyy')}`, 105, yPos, { align: 'center' });
-  yPos += 15;
-
-  // Net Worth Section
-  doc.setFontSize(14);
-  doc.setTextColor(0, 0, 0);
-  doc.text('Net Worth Summary', 14, yPos);
-  yPos += 5;
-
-  autoTable(doc, {
-    startY: yPos,
-    head: [['Description', 'Amount']],
-    body: [
-      ['Total Assets', formatCurrency(netWorthBreakdown.value.assets)],
-      ['Total Liabilities', formatCurrency(netWorthBreakdown.value.liabilities)],
-      ['Net Worth', formatCurrency(netWorthBreakdown.value.netWorth)],
-    ],
-    theme: 'striped',
-    headStyles: { fillColor: [30, 64, 175] },
-    margin: { left: 14 },
-  });
-
-  yPos = (doc as any).lastAutoTable.finalY + 15;
-
-  // Cash Flow Summary
-  if (cashFlowReport.value) {
-    doc.setFontSize(14);
-    doc.text('Cash Flow Summary', 14, yPos);
-    yPos += 5;
-
-    const savingsRate = parseFloat(cashFlowReport.value.total_income) > 0
-      ? ((parseFloat(cashFlowReport.value.net_cash_flow) / parseFloat(cashFlowReport.value.total_income)) * 100).toFixed(1)
-      : '0';
-
-    autoTable(doc, {
-      startY: yPos,
-      head: [['Metric', 'Amount']],
-      body: [
-        ['Total Income', formatCurrency(cashFlowReport.value.total_income)],
-        ['Total Expenses', formatCurrency(cashFlowReport.value.total_expenses)],
-        ['Net Cash Flow', formatCurrency(cashFlowReport.value.net_cash_flow)],
-        ['Savings Rate', `${savingsRate}%`],
-      ],
-      theme: 'striped',
-      headStyles: { fillColor: [30, 64, 175] },
-      margin: { left: 14 },
+async function exportToPDF() {
+  if (exportingPdf.value) return;
+  exportingPdf.value = true;
+  try {
+    const doc = await buildReportPdf({
+      periodLabel: selectedPeriod.value.charAt(0).toUpperCase() + selectedPeriod.value.slice(1),
+      start: periodDates.value.start,
+      end: periodDates.value.end,
+      generatedAt: new Date(),
+      netWorth: netWorthBreakdown.value,
+      cashFlow: cashFlowReport.value,
+      spending: spendingByCategory.value,
+      trends: monthlyTrends.value,
+      formatCurrency,
     });
-
-    yPos = (doc as any).lastAutoTable.finalY + 15;
+    doc.save(`indibudget-report-${periodDates.value.start}-to-${periodDates.value.end}.pdf`);
+  } catch (e) {
+    console.error('Failed to export PDF:', e);
+    alert('The PDF could not be made. Please try again.');
+  } finally {
+    exportingPdf.value = false;
   }
+}
 
-  // Spending by Category
-  if (spendingByCategory.value.length > 0) {
-    // Check if we need a new page
-    if (yPos > 230) {
-      doc.addPage();
-      yPos = 20;
-    }
-
-    doc.setFontSize(14);
-    doc.text('Spending by Category', 14, yPos);
-    yPos += 5;
-
-    autoTable(doc, {
-      startY: yPos,
-      head: [['Category', 'Amount', 'Percentage']],
-      body: spendingByCategory.value.map(cat => [
-        cat.category_name,
-        formatCurrency(cat.total),
-        `${cat.percentage.toFixed(1)}%`,
-      ]),
-      theme: 'striped',
-      headStyles: { fillColor: [30, 64, 175] },
-      margin: { left: 14 },
-    });
-
-    yPos = (doc as any).lastAutoTable.finalY + 15;
-  }
-
-  // Monthly Trends
-  if (monthlyTrends.value.length > 0) {
-    // Check if we need a new page
-    if (yPos > 180) {
-      doc.addPage();
-      yPos = 20;
-    }
-
-    doc.setFontSize(14);
-    doc.text('Monthly Trends (Last 12 Months)', 14, yPos);
-    yPos += 5;
-
-    autoTable(doc, {
-      startY: yPos,
-      head: [['Month', 'Income', 'Expenses', 'Net']],
-      body: monthlyTrends.value.map(trend => [
-        `${trend.month} ${trend.year}`,
-        formatCurrency(trend.income),
-        formatCurrency(trend.expenses),
-        formatCurrency(trend.net),
-      ]),
-      theme: 'striped',
-      headStyles: { fillColor: [30, 64, 175] },
-      margin: { left: 14 },
-    });
-  }
-
-  // Footer
-  const pageCount = doc.getNumberOfPages();
-  for (let i = 1; i <= pageCount; i++) {
-    doc.setPage(i);
-    doc.setFontSize(10);
-    doc.setTextColor(150, 150, 150);
-    doc.text(`Page ${i} of ${pageCount}`, 105, 290, { align: 'center' });
-    doc.text('Generated by indiBudget', 14, 290);
-  }
-
-  // Save the PDF
-  doc.save(`indibudget-report-${periodDates.value.start}-to-${periodDates.value.end}.pdf`);
+function clearReports() {
+  spendingByCategory.value = [];
+  monthlyTrends.value = [];
+  cashFlowReport.value = null;
+  lastYearCashFlow.value = null;
 }
 
 async function fetchReports() {
+  const current = live.session();
   loading.value = true;
   await nextTick();
   try {
@@ -635,24 +493,48 @@ async function fetchReports() {
       api.getCashFlowReport(lastYearPeriodDates.value.start, lastYearPeriodDates.value.end),
       accountsStore.fetchAccounts(),
     ]);
+    if (!current()) return;
     spendingByCategory.value = spending;
     monthlyTrends.value = trends;
     cashFlowReport.value = cashFlow;
     lastYearCashFlow.value = lastYearCf;
   } catch (e) {
     console.error('Failed to fetch reports:', e);
+    // A refusal leaves no figures behind from a read this person may no longer make.
+    if (current()) clearReports();
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
 
-watch(selectedPeriod, fetchReports);
-onMounted(async () => {
-  loadNetWorthHistory();
+/**
+ * Read everything, then file today's net worth under the budget on screen.
+ * Nothing is recorded unless the accounts were read in full in this same
+ * session: someone without access to Money would otherwise record a net
+ * worth of nothing, and a reply from before a switch of budget would be filed
+ * under the new one.
+ */
+async function refresh() {
+  const current = live.session();
+  const scope = netWorthScope.value;
   await fetchReports();
-  // Record a snapshot after fetching data
-  recordNetWorthSnapshot();
+  if (!current() || netWorthScope.value !== scope) return;
+  loadNetWorthHistory(scope);
+  if (scope && accountsStore.loaded) recordNetWorthSnapshot(scope);
+}
+
+const live = useLiveRefresh(refresh, {
+  clear: () => {
+    clearReports();
+    netWorthHistory.value = [];
+    loading.value = false;
+  },
 });
+
+watch(selectedPeriod, fetchReports);
+// Never show one budget's history while another is on screen.
+watch(netWorthScope, (scope) => loadNetWorthHistory(scope));
+onMounted(refresh);
 </script>
 
 <template>
@@ -691,6 +573,7 @@ onMounted(async () => {
           </button>
           <button
             @click="exportToPDF"
+            :disabled="exportingPdf"
             class="flex items-center gap-2 px-3 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors"
             title="Export to PDF"
           >

@@ -7,6 +7,7 @@ import EditHoldNotice from '../components/EditHoldNotice.vue';
 import SaveRefusalNotice from '../components/SaveRefusalNotice.vue';
 import { useLease } from '../composables/useLease';
 import { useSaveConflict } from '../composables/useSaveConflict';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 
 const categoriesStore = useCategoriesStore();
 
@@ -218,6 +219,9 @@ async function handleDeleteCategory() {
 
 onMounted(() => {
   categoriesStore.fetchCategories();
+});
+useLiveRefresh(categoriesStore.fetchCategories, {
+  busy: () => showAddModal.value || showEditModal.value || showDeleteConfirm.value,
 });
 </script>
 

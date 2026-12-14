@@ -3,6 +3,7 @@ import { ref, onMounted } from 'vue';
 import * as api from '../services/api';
 import { useAccountsStore, useCategoriesStore } from '../stores';
 import RecurringEditModal from '../components/RecurringEditModal.vue';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 import { localDate } from '../utils/dates';
 import type { RecurringTransaction, DetectedRecurring, CreateRecurringRequest, SavingsSummary } from '../types';
 
@@ -22,6 +23,16 @@ const cancelReason = ref('');
 /** The schedule open for editing. */
 const editingId = ref<string | null>(null);
 
+const live = useLiveRefresh(load, {
+  busy: () =>
+    showAddModal.value || showDetectedModal.value || showCancelModal.value || editingId.value !== null,
+  clear: () => {
+    recurring.value = [];
+    detectedPatterns.value = [];
+    savingsSummary.value = null;
+  },
+});
+
 const newRecurring = ref<CreateRecurringRequest>({
   account_id: '',
   transaction_type: 'expense',
@@ -31,30 +42,41 @@ const newRecurring = ref<CreateRecurringRequest>({
   start_date: new Date().toISOString().split('T')[0],
 });
 
-onMounted(async () => {
-  loading.value = true;
-  await Promise.all([
+function load() {
+  return Promise.all([
     accountsStore.fetchAccounts(),
     categoriesStore.fetchCategories(),
     fetchRecurring(),
     fetchSavingsSummary(),
   ]);
+}
+
+onMounted(async () => {
+  loading.value = true;
+  await load();
   loading.value = false;
 });
 
 async function fetchRecurring() {
+  const current = live.session();
   try {
-    recurring.value = await api.getRecurring();
+    const result = await api.getRecurring();
+    if (current()) recurring.value = result;
   } catch (e) {
     console.error('Failed to fetch recurring:', e);
+    // A refusal leaves nothing behind from a read this person may no longer make.
+    if (current()) recurring.value = [];
   }
 }
 
 async function fetchSavingsSummary() {
+  const current = live.session();
   try {
-    savingsSummary.value = await api.getSavingsSummary();
+    const result = await api.getSavingsSummary();
+    if (current()) savingsSummary.value = result;
   } catch (e) {
     console.error('Failed to fetch savings summary:', e);
+    if (current()) savingsSummary.value = null;
   }
 }
 

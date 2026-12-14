@@ -8,6 +8,7 @@ import { format, startOfMonth, endOfMonth, parseISO, isSameDay, isSameMonth } fr
 import { useCalendarStore, useCategoriesStore } from '../stores';
 import * as api from '../services/api';
 import RecurringEditModal from '../components/RecurringEditModal.vue';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 import type { UpcomingRecurring, BillReminder, CalendarEvent } from '../types';
 
 const calendarStore = useCalendarStore();
@@ -387,15 +388,21 @@ const goToToday = () => {
 };
 
 async function fetchBillData() {
+  const current = live.session();
   try {
     const [recurring, reminders] = await Promise.all([
       api.getUpcomingRecurring(90),
       api.getBillReminders(30),
     ]);
+    if (!current()) return;
     upcomingRecurring.value = recurring;
     billReminders.value = reminders;
   } catch (e) {
     console.error('Failed to fetch bill data:', e);
+    // A refusal leaves no bills behind from a read this person may no longer make.
+    if (!current()) return;
+    upcomingRecurring.value = [];
+    billReminders.value = [];
   }
 }
 
@@ -422,6 +429,20 @@ watch([viewMode, expandedDates, displayMode], updateCalendarEvents, { deep: true
 watch(() => calendarStore.events, updateCalendarEvents);
 
 onMounted(fetchData);
+
+// Re-reads the range on screen, which may not be this month.
+const live = useLiveRefresh(
+  () => Promise.all([categoriesStore.fetchCategories(), refreshAfterEdit()]),
+  {
+    busy: () => showEventModal.value || editingRecurringId.value !== null,
+    clear: () => {
+      upcomingRecurring.value = [];
+      billReminders.value = [];
+      selectedEvents.value = [];
+      updateCalendarEvents();
+    },
+  }
+);
 </script>
 
 <template>

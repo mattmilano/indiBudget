@@ -8,6 +8,7 @@ import EditHoldNotice from '../components/EditHoldNotice.vue';
 import SaveRefusalNotice from '../components/SaveRefusalNotice.vue';
 import { useLease } from '../composables/useLease';
 import { useSaveConflict } from '../composables/useSaveConflict';
+import { useLiveRefresh } from '../composables/useLiveRefresh';
 
 const goals = ref<SavingsGoal[]>([]);
 const showAddModal = ref(false);
@@ -20,6 +21,15 @@ const contributing = ref(false);
 // Delete confirmation
 const showDeleteConfirm = ref(false);
 const goalToDelete = ref<SavingsGoal | null>(null);
+
+const live = useLiveRefresh(fetchGoals, {
+  busy: () =>
+    showAddModal.value || showEditModal.value || showContributionModal.value || showDeleteConfirm.value,
+  clear: () => {
+    goals.value = [];
+    loading.value = false;
+  },
+});
 
 // Contribution form
 const contributionAmount = ref('');
@@ -98,13 +108,17 @@ const sortedGoals = computed(() => {
 });
 
 async function fetchGoals() {
+  const current = live.session();
   loading.value = true;
   try {
-    goals.value = await api.getGoals();
+    const result = await api.getGoals();
+    if (current()) goals.value = result;
   } catch (e) {
     console.error('Failed to fetch goals:', e);
+    // A refusal leaves no goals behind from a read this person may no longer make.
+    if (current()) goals.value = [];
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
 
