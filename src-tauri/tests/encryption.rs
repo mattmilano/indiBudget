@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use indibudget_lib::services::encryption::EncryptionService;
+use indibudget_lib::services::encryption::{EncryptionError, EncryptionService};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,13 +30,37 @@ fn service() -> EncryptionService {
     EncryptionService::new(temp_data_dir()).expect("encryption service")
 }
 
+// The service changes encryption in two steps — record, then confirm once the
+// budget file has been converted (see `AppState`). With no budget file
+// involved, these helpers take both steps at once.
+
+fn enable(svc: &mut EncryptionService, password: &str) -> Result<(), EncryptionError> {
+    let key = svc.begin_enable(password)?;
+    svc.commit_pending(key)
+}
+
+fn unlock(svc: &mut EncryptionService, password: &str) -> Result<(), EncryptionError> {
+    let (slot, key) = svc.keys_for(password)?.remove(0);
+    svc.accept(slot, key)
+}
+
+fn change_password(svc: &mut EncryptionService, old: &str, new: &str) -> Result<(), EncryptionError> {
+    let (_, new_key) = svc.begin_change(old, new)?;
+    svc.commit_pending(new_key)
+}
+
+fn disable(svc: &mut EncryptionService, password: &str) -> Result<(), EncryptionError> {
+    svc.begin_disable(password)?;
+    svc.finish_disable()
+}
+
 const GOOD: &str = "Passw0rd!";
 const GOOD2: &str = "N3wSecret!";
 
 #[test]
 fn round_trip_encrypt_decrypt_is_identity() {
     let mut svc = service();
-    svc.enable(GOOD).expect("enable");
+    enable(&mut svc, GOOD).expect("enable");
     assert!(svc.is_enabled() && svc.is_unlocked());
 
     let secret = "Account #1234 — rent $1,200.00";
@@ -56,7 +80,7 @@ fn wrong_password_fails_closed_and_leaves_data_recoverable() {
     // Enable and encrypt, then drop the service (simulates app close).
     {
         let mut svc = EncryptionService::new(dir.clone()).unwrap();
-        svc.enable(GOOD).unwrap();
+        enable(&mut svc, GOOD).unwrap();
         ciphertext = svc.encrypt(secret).unwrap();
     }
 
@@ -67,18 +91,18 @@ fn wrong_password_fails_closed_and_leaves_data_recoverable() {
 
     // Wrong password is rejected via the verification hash, not by attempting
     // a corrupting decrypt.
-    assert!(svc.unlock("WrongPass9!").is_err(), "wrong password must fail");
+    assert!(unlock(&mut svc, "WrongPass9!").is_err(), "wrong password must fail");
     assert!(!svc.is_unlocked(), "failed unlock must not unlock");
 
     // The correct password still works afterward, and data is intact.
-    svc.unlock(GOOD).expect("correct password unlocks");
+    unlock(&mut svc, GOOD).expect("correct password unlocks");
     assert_eq!(svc.decrypt(&ciphertext).unwrap(), secret, "data intact after wrong attempt");
 }
 
 #[test]
 fn locked_state_denies_encrypt_and_decrypt() {
     let mut svc = service();
-    svc.enable(GOOD).unwrap();
+    enable(&mut svc, GOOD).unwrap();
     let ct = svc.encrypt("x").unwrap();
 
     svc.lock();
@@ -94,12 +118,12 @@ fn password_change_rotates_credentials() {
     let dir = temp_data_dir();
 
     let mut svc = EncryptionService::new(dir.clone()).unwrap();
-    svc.enable(GOOD).unwrap();
-    svc.change_password(GOOD, GOOD2).expect("change password");
+    enable(&mut svc, GOOD).unwrap();
+    change_password(&mut svc, GOOD, GOOD2).expect("change password");
 
     let mut svc2 = EncryptionService::new(dir).unwrap();
-    assert!(svc2.unlock(GOOD).is_err(), "old password must stop working");
-    svc2.unlock(GOOD2).expect("new password must unlock");
+    assert!(unlock(&mut svc2, GOOD).is_err(), "old password must stop working");
+    unlock(&mut svc2, GOOD2).expect("new password must unlock");
 }
 
 #[test]
@@ -113,16 +137,16 @@ fn password_change_preserves_encrypted_data() {
     let secret = "balance-snapshot";
 
     let mut svc = EncryptionService::new(dir.clone()).unwrap();
-    svc.enable(GOOD).unwrap();
+    enable(&mut svc, GOOD).unwrap();
     let ct = svc.encrypt(secret).unwrap();
 
-    svc.change_password(GOOD, GOOD2).expect("change password");
+    change_password(&mut svc, GOOD, GOOD2).expect("change password");
 
     // Data must remain readable after a password change. Fails today.
     assert_eq!(svc.decrypt(&ct).unwrap(), secret, "data must survive password change");
 
     let mut svc2 = EncryptionService::new(dir).unwrap();
-    svc2.unlock(GOOD2).expect("new password unlocks");
+    unlock(&mut svc2, GOOD2).expect("new password unlocks");
     assert_eq!(svc2.decrypt(&ct).unwrap(), secret, "data intact under new password");
 }
 
@@ -137,20 +161,20 @@ fn weak_passwords_are_rejected_by_policy() {
     ];
     for (pw, why) in cases {
         let mut svc = service();
-        assert!(svc.enable(pw).is_err(), "weak password ({why}) must be rejected");
+        assert!(enable(&mut svc, pw).is_err(), "weak password ({why}) must be rejected");
         assert!(!svc.is_enabled(), "rejected password must not enable encryption");
     }
 
     // A compliant password is accepted.
     let mut svc = service();
-    assert!(svc.enable("Strong1A").is_ok(), "compliant password must be accepted");
+    assert!(enable(&mut svc, "Strong1A").is_ok(), "compliant password must be accepted");
 }
 
 #[test]
 fn tampered_ciphertext_is_rejected_by_gcm_integrity() {
     // GCM must fail closed on tamper, not return garbage.
     let mut svc = service();
-    svc.enable(GOOD).unwrap();
+    enable(&mut svc, GOOD).unwrap();
     let ct = svc.encrypt("integrity-protected").unwrap();
 
     // Flip a character in the middle of the base64 ciphertext.
@@ -167,9 +191,9 @@ fn tampered_ciphertext_is_rejected_by_gcm_integrity() {
 #[test]
 fn disable_requires_correct_password() {
     let mut svc = service();
-    svc.enable(GOOD).unwrap();
-    assert!(svc.disable("WrongPass9!").is_err(), "disable must verify password");
+    enable(&mut svc, GOOD).unwrap();
+    assert!(disable(&mut svc, "WrongPass9!").is_err(), "disable must verify password");
     assert!(svc.is_enabled(), "failed disable must leave encryption enabled");
-    svc.disable(GOOD).expect("correct password disables");
+    disable(&mut svc, GOOD).expect("correct password disables");
     assert!(!svc.is_enabled());
 }

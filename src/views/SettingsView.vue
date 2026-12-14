@@ -5,6 +5,7 @@ import * as api from '../services/api';
 import * as simplefin from '../services/simplefin';
 import { useTheme, type ThemeMode } from '../composables/useTheme';
 import { useAccountsStore } from '../stores';
+import { useMultiUserStore } from '../stores/multiuser';
 import BackupRestoreDialog from '../components/BackupRestoreDialog.vue';
 import {
   PLAINTEXT_WARNING,
@@ -24,6 +25,7 @@ import type {
 
 const { currentTheme, setTheme } = useTheme();
 const accountsStore = useAccountsStore();
+const sharing = useMultiUserStore();
 
 const settings = ref({
   currency: 'USD',
@@ -56,7 +58,7 @@ const notificationStatus = ref('');
 const isCheckingNotifications = ref(false);
 
 // Encryption state
-const encryptionStatus = ref<EncryptionStatus>({ enabled: false, unlocked: false });
+const encryptionStatus = ref<EncryptionStatus>({ enabled: false, unlocked: false, needs_upgrade: false });
 const encryptionPassword = ref('');
 const encryptionConfirmPassword = ref('');
 const encryptionOldPassword = ref('');
@@ -301,16 +303,23 @@ function clearEncryptionMessages() {
   encryptionError.value = '';
 }
 
+/** The backend refuses in whole sentences; show them as they are. */
+function encryptionSentence(e: unknown, fallback: string): string {
+  if (typeof e === 'string' && e.trim()) return e;
+  if (e instanceof Error && e.message) return e.message;
+  return fallback;
+}
+
 async function enableEncryption() {
   clearEncryptionMessages();
 
   if (encryptionPassword.value.length < 8) {
-    encryptionError.value = 'Password must be at least 8 characters.';
+    encryptionError.value = 'The password must be at least 8 characters long.';
     return;
   }
 
   if (encryptionPassword.value !== encryptionConfirmPassword.value) {
-    encryptionError.value = 'Passwords do not match.';
+    encryptionError.value = 'The two passwords do not match.';
     return;
   }
 
@@ -318,11 +327,12 @@ async function enableEncryption() {
   try {
     await api.enableEncryption(encryptionPassword.value);
     encryptionStatus.value = await api.getEncryptionStatus();
-    encryptionMessage.value = 'Encryption enabled successfully!';
+    encryptionMessage.value =
+      'Encryption is on. Your budget file is now encrypted, and indiBudget will ask for this password each time it opens.';
     encryptionPassword.value = '';
     encryptionConfirmPassword.value = '';
   } catch (e) {
-    encryptionError.value = 'Failed to enable encryption. Please try again.';
+    encryptionError.value = encryptionSentence(e, 'Encryption could not be turned on. Your budget has not been changed.');
     console.error('Failed to enable encryption:', e);
   } finally {
     isEncryptionLoading.value = false;
@@ -333,7 +343,7 @@ async function disableEncryption() {
   clearEncryptionMessages();
 
   if (!encryptionPassword.value) {
-    encryptionError.value = 'Please enter your password to disable encryption.';
+    encryptionError.value = 'Enter your password to turn encryption off.';
     return;
   }
 
@@ -341,48 +351,47 @@ async function disableEncryption() {
   try {
     await api.disableEncryption(encryptionPassword.value);
     encryptionStatus.value = await api.getEncryptionStatus();
-    encryptionMessage.value = 'Encryption disabled successfully.';
+    encryptionMessage.value = 'Encryption is off. Your budget file is no longer encrypted.';
     encryptionPassword.value = '';
   } catch (e) {
-    encryptionError.value = 'Invalid password. Please try again.';
+    encryptionError.value = encryptionSentence(e, 'Encryption could not be turned off. Your budget is still encrypted.');
     console.error('Failed to disable encryption:', e);
   } finally {
     isEncryptionLoading.value = false;
   }
 }
 
-async function unlockEncryption() {
-  clearEncryptionMessages();
-
-  if (!encryptionPassword.value) {
-    encryptionError.value = 'Please enter your password.';
-    return;
-  }
-
-  isEncryptionLoading.value = true;
-  try {
-    await api.unlockEncryption(encryptionPassword.value);
-    encryptionStatus.value = await api.getEncryptionStatus();
-    encryptionMessage.value = 'Encryption unlocked!';
-    encryptionPassword.value = '';
-  } catch (e) {
-    encryptionError.value = 'Invalid password. Please try again.';
-    console.error('Failed to unlock encryption:', e);
-  } finally {
-    isEncryptionLoading.value = false;
-  }
-}
-
+/**
+ * Close the budget and forget its key, then reload the window so nothing read
+ * from the budget is left in its memory. The window comes back on the unlock
+ * screen.
+ */
 async function lockEncryption() {
   clearEncryptionMessages();
 
+  // Asked afresh, so the warning names what is really connected right now.
+  await sharing.refreshStatus().catch(() => {});
+  const sharingStatus = sharing.status;
+  let question = 'Lock indiBudget now? The budget will close, and you will need your password to open it again.';
+  if (sharingStatus.hosting) {
+    question =
+      'Lock indiBudget now? You are hosting this budget, so everyone connected from other computers will be ' +
+      'disconnected, and nobody can join until you unlock it and start hosting again.';
+  } else if (sharingStatus.connected) {
+    question =
+      'Lock indiBudget now? You will be disconnected from the budget on ' +
+      `${sharingStatus.connected_to ?? 'the other computer'}, and will need to sign in again after unlocking.`;
+  }
+  if (!window.confirm(question)) return;
+
+  isEncryptionLoading.value = true;
   try {
     await api.lockEncryption();
-    encryptionStatus.value = await api.getEncryptionStatus();
-    encryptionMessage.value = 'Encryption locked.';
+    window.location.reload();
   } catch (e) {
-    encryptionError.value = 'Failed to lock encryption.';
+    encryptionError.value = encryptionSentence(e, 'indiBudget could not lock the budget.');
     console.error('Failed to lock encryption:', e);
+    isEncryptionLoading.value = false;
   }
 }
 
@@ -390,19 +399,19 @@ async function changeEncryptionPassword() {
   clearEncryptionMessages();
 
   if (encryptionNewPassword.value.length < 8) {
-    encryptionError.value = 'New password must be at least 8 characters.';
+    encryptionError.value = 'The new password must be at least 8 characters long.';
     return;
   }
 
   isEncryptionLoading.value = true;
   try {
     await api.changeEncryptionPassword(encryptionOldPassword.value, encryptionNewPassword.value);
-    encryptionMessage.value = 'Password changed successfully!';
+    encryptionMessage.value = 'Password changed. Your budget is now encrypted under the new password.';
     encryptionOldPassword.value = '';
     encryptionNewPassword.value = '';
     showChangePassword.value = false;
   } catch (e) {
-    encryptionError.value = 'Failed to change password. Please check your current password.';
+    encryptionError.value = encryptionSentence(e, 'The password could not be changed.');
     console.error('Failed to change encryption password:', e);
   } finally {
     isEncryptionLoading.value = false;
@@ -771,7 +780,7 @@ function formatLastSync(dateStr: string | null): string {
             <div>
               <p class="font-medium text-gray-900 dark:text-white">Data Encryption</p>
               <p class="text-sm text-gray-500 dark:text-gray-400">
-                Encrypt sensitive data at rest using AES-256 encryption
+                Encrypts the whole budget file on this computer, and its journal, with AES-256 (SQLCipher)
               </p>
             </div>
             <span
@@ -784,16 +793,25 @@ function formatLastSync(dateStr: string | null): string {
                   : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400'
               ]"
             >
-              {{ encryptionStatus.enabled ? (encryptionStatus.unlocked ? 'Unlocked' : 'Locked') : 'Disabled' }}
+              {{ encryptionStatus.enabled ? (encryptionStatus.unlocked ? 'On · Unlocked' : 'Locked') : 'Off' }}
             </span>
           </div>
 
           <!-- Not enabled: show enable form -->
           <div v-if="!encryptionStatus.enabled" class="space-y-3 pt-2">
-            <p class="text-sm text-gray-600 dark:text-gray-400">
-              Enable encryption to protect your financial data with a password.
-              You will need this password to access your data.
-            </p>
+            <div class="text-sm text-gray-600 dark:text-gray-400 space-y-2">
+              <p>
+                Turning encryption on rewrites your budget file in encrypted form, which may take a moment for a
+                large budget. From then on indiBudget asks for this password every time it opens, and anyone who
+                copies the file without the password sees only scrambled data.
+              </p>
+              <p>
+                Your password is never stored. <strong class="text-gray-800 dark:text-gray-200">If you forget it,
+                your budget cannot be recovered</strong> — nobody, including the people who make indiBudget, can
+                open it without the password. Keep a backup somewhere safe: backups you export are separate files
+                and are encrypted separately — see the backup options below.
+              </p>
+            </div>
             <div>
               <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Password</label>
               <input
@@ -821,35 +839,17 @@ function formatLastSync(dateStr: string | null): string {
             </button>
           </div>
 
-          <!-- Enabled but locked: show unlock form -->
-          <div v-else-if="!encryptionStatus.unlocked" class="space-y-3 pt-2">
-            <p class="text-sm text-gray-600 dark:text-gray-400">
-              Enter your password to unlock encrypted data.
-            </p>
-            <div>
-              <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Password</label>
-              <input
-                v-model="encryptionPassword"
-                type="password"
-                placeholder="Enter your encryption password"
-                class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-              />
-            </div>
-            <button
-              @click="unlockEncryption"
-              :disabled="isEncryptionLoading"
-              class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50"
-            >
-              {{ isEncryptionLoading ? 'Unlocking...' : 'Unlock' }}
-            </button>
-          </div>
-
           <!-- Enabled and unlocked: show management options -->
           <div v-else class="space-y-4 pt-2">
+            <p class="text-sm text-gray-600 dark:text-gray-400">
+              Your budget file is encrypted. Your password is never stored, and without it the budget cannot be
+              recovered. Locking closes the budget until the password is entered again.
+            </p>
             <div class="flex gap-3">
               <button
                 @click="lockEncryption"
-                class="px-4 py-2 bg-yellow-600 text-white rounded-lg hover:bg-yellow-700 transition-colors"
+                :disabled="isEncryptionLoading"
+                class="px-4 py-2 bg-yellow-600 text-white rounded-lg hover:bg-yellow-700 transition-colors disabled:opacity-50"
               >
                 Lock Now
               </button>
@@ -893,7 +893,7 @@ function formatLastSync(dateStr: string | null): string {
             <!-- Disable encryption -->
             <div class="pt-4 border-t border-gray-200 dark:border-gray-600">
               <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
-                To disable encryption, enter your password:
+                To turn encryption off, enter your password. Your budget file will be rewritten unencrypted.
               </p>
               <div class="flex gap-3">
                 <input

@@ -56,6 +56,11 @@ export class BoundaryError extends Error {
   get isDenied() {
     return this.kind === 'denied';
   }
+
+  /** The budget is encrypted and locked on this computer. */
+  get isLocked() {
+    return this.kind === 'locked';
+  }
 }
 
 /**

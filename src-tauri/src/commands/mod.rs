@@ -110,9 +110,46 @@ impl std::fmt::Display for InitError {
     }
 }
 
+/// What the window should show once startup has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Startup {
+    /// The budget is encrypted and waiting for its password: show the unlock
+    /// screen, not the app.
+    pub locked: bool,
+}
+
+/// Why the budget is not open although startup has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Locked {
+    /// The settings say encryption is on but the file is plain — encryption
+    /// turned on before indiBudget really encrypted anything. Unlocking
+    /// encrypts it.
+    needs_upgrade: bool,
+}
+
+/// The refusal for anything asked of a locked budget.
+pub const LOCKED_SENTENCE: &str =
+    "indiBudget is locked. Enter your encryption password to open the budget.";
+
+/// The refusal for a wrong password. Says nothing about why, or which part of
+/// the check failed.
+pub const WRONG_PASSWORD_SENTENCE: &str = "That password is not right. Check it and try again.";
+
+/// How long locking or converting waits for requests already under way to
+/// finish with the database.
+const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct AppState {
     pub db: Mutex<Option<std::sync::Arc<Database>>>,
     pub encryption: Mutex<Option<EncryptionService>>,
+    /// Set while an encrypted budget waits for its password.
+    locked: Mutex<Option<Locked>>,
+    /// This window's claim on the budget while it is locked (see
+    /// `database::claim`); an open budget holds its own.
+    claim: Mutex<Option<std::fs::File>>,
+    /// Where the budget is, decided once at startup so a test, or a change
+    /// to the environment while running, cannot point a later step elsewhere.
+    db_path: Mutex<Option<PathBuf>>,
     /// Edit holds and the news ring, shared with the hosting process when this
     /// machine is hosting. One set, always — see `multiuser::boundary_invoke`.
     pub shared: std::sync::Arc<crate::boundary::SharedState>,
@@ -140,6 +177,9 @@ impl AppState {
         Self {
             db: Mutex::new(None),
             encryption: Mutex::new(None),
+            locked: Mutex::new(None),
+            claim: Mutex::new(None),
+            db_path: Mutex::new(None),
             shared: std::sync::Arc::new(crate::boundary::SharedState::new()),
             registry: std::sync::Arc::new(crate::boundary::commands::build_registry()),
             multi_user: multiuser::MultiUser::new(),
@@ -172,27 +212,29 @@ impl AppState {
         else {
             return Ok(());
         };
-        let db = self
-            .db
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or("Database not initialized")?;
+        let db = self.open_db()?;
         db.with_connection(|conn| repository::set_setting(conn, LOCATION_DISMISSED_KEY, &warning.key))
             .map_err(|e| e.to_string())
     }
 
-    pub fn init_database(&self) -> Result<(), InitError> {
-        // Already open: a reloaded window asks again, and opening a second
-        // time would be refused by this window's own lock on the file.
-        if self
-            .db
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
-        {
-            return Ok(());
+    /// Open the budget — or, if it is encrypted, claim it and wait for the
+    /// password.
+    ///
+    /// Before anything is opened, any encryption change that was cut short is
+    /// put right (see `database::cipher`), and the settings are reconciled
+    /// with the file as it actually is: the file, not the settings, says
+    /// whether a password is needed.
+    pub fn init_database(&self) -> Result<Startup, InitError> {
+        // Already open, or already waiting: a reloaded window asks again, and
+        // starting a second time would be refused by this window's own claim.
+        if lock_of(&self.db).is_some() {
+            return Ok(Startup { locked: false });
         }
+        if lock_of(&self.locked).is_some() {
+            return Ok(Startup { locked: true });
+        }
+        let failed = |message: String| InitError::Failed { message };
+
         let db_path = database::get_database_path();
         // Opened all the same — refusing would lock someone out of their own
         // budget over a risk — but the person is told, and can dismiss it.
@@ -201,31 +243,423 @@ impl AppState {
                 key: format!("{}|{risk:?}", db_path.display()),
                 message: database::location::warning(&db_path, &risk),
             });
-        let db = Database::new(db_path.clone()).map_err(|e| match e {
+
+        // Claimed before anything is read or repaired, so a second window
+        // never touches the files at all.
+        let claim = database::claim(&db_path).map_err(|e| match e {
             DatabaseError::AlreadyOpen => InitError::Refused { message: e.to_string() },
-            other => InitError::Failed { message: other.to_string() },
+            other => failed(other.to_string()),
+        })?;
+        database::cipher::recover(&db_path).map_err(|e| {
+            failed(format!(
+                "indiBudget could not tidy up after an encryption change that was interrupted: {e}. \
+                 Your budget has not been changed."
+            ))
         })?;
 
-        // Lock mutex, recovering from poison if a previous thread panicked
-        let mut db_guard = self
-            .db
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *db_guard = Some(std::sync::Arc::new(db));
-        drop(db_guard);
-
-        // Initialize encryption service
         let data_dir = db_path.parent().unwrap_or(&db_path).to_path_buf();
-        let encryption =
-            EncryptionService::new(data_dir).map_err(|e| InitError::Failed { message: e.to_string() })?;
+        let mut encryption = EncryptionService::new(data_dir).map_err(|e| failed(e.to_string()))?;
+        let kind = database::cipher::file_kind(&db_path).map_err(|e| failed(e.to_string()))?;
+        *lock_of(&self.db_path) = Some(db_path.clone());
 
-        let mut enc_guard = self
-            .encryption
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *enc_guard = Some(encryption);
+        let locked = match kind {
+            database::cipher::FileKind::Encrypted => {
+                if !encryption.has_any_key() {
+                    return Err(failed(
+                        "This budget is encrypted, but the file holding its encryption settings \
+                         (encryption.json, beside the budget) is missing or damaged, so it cannot be \
+                         unlocked. Put that file back, or restore a backup."
+                            .into(),
+                    ));
+                }
+                Some(Locked { needs_upgrade: false })
+            }
+            database::cipher::FileKind::Plain | database::cipher::FileKind::Missing => {
+                match encryption.pending_kind() {
+                    // Turning encryption off had swapped in the plain copy
+                    // but not yet recorded it.
+                    Some(services::encryption::PendingKind::Disable) => {
+                        encryption.finish_disable().map_err(|e| failed(e.to_string()))?;
+                        None
+                    }
+                    _ if encryption.is_enabled() => Some(Locked { needs_upgrade: true }),
+                    // Turning encryption on stopped before the encrypted copy
+                    // took the budget's place.
+                    Some(_) => {
+                        encryption.abandon_pending().map_err(|e| failed(e.to_string()))?;
+                        None
+                    }
+                    None => None,
+                }
+            }
+        };
 
+        *lock_of(&self.encryption) = Some(encryption);
+        if let Some(locked) = locked {
+            *lock_of(&self.claim) = Some(claim);
+            *lock_of(&self.locked) = Some(locked);
+            return Ok(Startup { locked: true });
+        }
+
+        let db = Database::open_claimed(&db_path, None, claim).map_err(|e| failed(e.to_string()))?;
+        let _ = database::cipher::discard_original(&db_path);
+        *lock_of(&self.db) = Some(std::sync::Arc::new(db));
+        Ok(Startup { locked: false })
+    }
+
+    /// Whether an encrypted budget is waiting for its password.
+    pub fn is_locked(&self) -> bool {
+        lock_of(&self.locked).is_some()
+    }
+
+    /// The sentence for a request that finds no open database.
+    pub fn not_open_sentence(&self) -> String {
+        if self.is_locked() {
+            LOCKED_SENTENCE.to_string()
+        } else {
+            "Database not initialized".to_string()
+        }
+    }
+
+    /// The open database, or the sentence saying why there is none.
+    pub fn open_db(&self) -> Result<std::sync::Arc<Database>, String> {
+        let guard = lock_of(&self.db);
+        match guard.as_ref() {
+            Some(db) => Ok(std::sync::Arc::clone(db)),
+            None => Err(self.not_open_sentence()),
+        }
+    }
+
+    fn path(&self) -> Result<PathBuf, String> {
+        lock_of(&self.db_path)
+            .clone()
+            .ok_or_else(|| "indiBudget has not finished starting.".to_string())
+    }
+
+    pub fn encryption_status(&self) -> services::encryption::EncryptionStatus {
+        let guard = lock_of(&self.encryption);
+        let locked = *lock_of(&self.locked);
+        services::encryption::EncryptionStatus {
+            enabled: locked.is_some() || guard.as_ref().is_some_and(|e| e.is_enabled()),
+            unlocked: guard.as_ref().is_some_and(|e| e.is_unlocked()),
+            needs_upgrade: locked.is_some_and(|l| l.needs_upgrade),
+        }
+    }
+
+    /// Open a locked budget with its password.
+    ///
+    /// Returns a sentence to show before carrying on, when there is something
+    /// to say — that a budget from an earlier version has now really been
+    /// encrypted, or could not be.
+    pub fn unlock(&self, password: &str) -> Result<Option<String>, String> {
+        let mut enc_guard = lock_of(&self.encryption);
+        let encryption = enc_guard.as_mut().ok_or("indiBudget has not finished starting.")?;
+        let mut db_guard = lock_of(&self.db);
+        let Some(locked) = *lock_of(&self.locked) else {
+            return if db_guard.is_some() {
+                Ok(None)
+            } else {
+                Err("indiBudget has not finished starting.".into())
+            };
+        };
+        let path = self.path()?;
+
+        let keys = encryption.keys_for(password).map_err(|e| match e {
+            services::encryption::EncryptionError::InvalidPassword => WRONG_PASSWORD_SENTENCE.to_string(),
+            other => other.to_string(),
+        })?;
+        let claim = match lock_of(&self.claim).take() {
+            Some(claim) => claim,
+            None => database::claim(&path).map_err(|e| e.to_string())?,
+        };
+        let put_back = |claim: std::fs::File| *lock_of(&self.claim) = Some(claim);
+
+        let mut notice = None;
+        let db = if locked.needs_upgrade {
+            // Encryption was "on" but the file never was encrypted. Open it
+            // as it is, then encrypt it for real under the same key.
+            let Some((slot, key)) = keys.into_iter().find(|(s, _)| *s == services::encryption::KeySlot::Current)
+            else {
+                put_back(claim);
+                return Err(WRONG_PASSWORD_SENTENCE.into());
+            };
+            let db = match Database::open_claimed(&path, None, claim) {
+                Ok(db) => db,
+                Err(e) => {
+                    if let Ok(claim) = database::claim(&path) {
+                        put_back(claim);
+                    }
+                    return Err(format!("The budget could not be opened: {e}"));
+                }
+            };
+            let to = key.clone();
+            encryption.accept(slot, key).map_err(|e| e.to_string())?;
+            let db = match database::cipher::convert(db, &path, None, Some(&to)) {
+                Ok(db) => {
+                    notice = Some(
+                        "Your budget file is now encrypted. Earlier versions of indiBudget asked for \
+                         this password but left the file itself unencrypted."
+                            .to_string(),
+                    );
+                    db
+                }
+                Err(failed) => {
+                    notice = Some(format!(
+                        "Your budget is open, but it could not be encrypted: {} It is still stored \
+                         unencrypted; indiBudget will try again the next time you unlock it.",
+                        failed.error
+                    ));
+                    failed
+                        .db
+                        .ok_or("The budget could not be reopened. Restart indiBudget.")?
+                }
+            };
+            db
+        } else {
+            let mut opened = None;
+            for (slot, key) in keys {
+                match database::cipher::key_opens(&path, &key) {
+                    Ok(true) => {
+                        opened = Some((slot, key));
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        put_back(claim);
+                        return Err(format!("The budget could not be opened: {e}"));
+                    }
+                }
+            }
+            let Some((slot, key)) = opened else {
+                put_back(claim);
+                return Err(WRONG_PASSWORD_SENTENCE.into());
+            };
+            let db = match Database::open_claimed(&path, Some(&key), claim) {
+                Ok(db) => db,
+                Err(e) => {
+                    if let Ok(claim) = database::claim(&path) {
+                        put_back(claim);
+                    }
+                    return Err(format!("The budget could not be opened: {e}"));
+                }
+            };
+            encryption.accept(slot, key).map_err(|e| e.to_string())?;
+            db
+        };
+
+        let _ = database::cipher::discard_original(&path);
+        *db_guard = Some(std::sync::Arc::new(db));
+        *lock_of(&self.locked) = None;
+        Ok(notice)
+    }
+
+    /// Lock an encrypted budget: stop sharing it, close it and forget the key.
+    ///
+    /// The window reloads afterwards, so nothing read from the budget survives
+    /// in its memory either.
+    pub fn lock_budget(&self) -> Result<(), String> {
+        if self.is_locked() {
+            return Ok(());
+        }
+        {
+            let guard = lock_of(&self.encryption);
+            let encryption = guard.as_ref().ok_or("indiBudget has not finished starting.")?;
+            if !encryption.is_enabled() {
+                return Err("Encryption is not turned on, so there is nothing to lock. Turn it on in Settings first.".into());
+            }
+        }
+        // Other computers are disconnected first: they hold the database too.
+        multiuser::stop_hosting_on(self);
+        multiuser::disconnect_on(self);
+
+        let path = self.path()?;
+        let mut enc_guard = lock_of(&self.encryption);
+        let mut db_guard = lock_of(&self.db);
+        // Refused from here on, before the database has even closed.
+        *lock_of(&self.locked) = Some(Locked { needs_upgrade: false });
+        if let Some(encryption) = enc_guard.as_mut() {
+            encryption.lock();
+        }
+        if let Some(db) = db_guard.take() {
+            match settle(db) {
+                Ok(db) => *lock_of(&self.claim) = db.close(),
+                // Something is still finishing with it; it closes when that
+                // does. Every new request is already refused.
+                Err(db) => drop(db),
+            }
+        }
+        let needs_upgrade = database::cipher::file_kind(&path)
+            .map(|k| k != database::cipher::FileKind::Encrypted)
+            .unwrap_or(false);
+        *lock_of(&self.locked) = Some(Locked { needs_upgrade });
         Ok(())
+    }
+
+    /// Encrypt the open budget under a new password.
+    pub fn enable_encryption(&self, password: &str) -> Result<(), String> {
+        self.refuse_while_shared("turning encryption on")?;
+        let path = self.path()?;
+        let mut enc_guard = lock_of(&self.encryption);
+        let encryption = enc_guard.as_mut().ok_or("indiBudget has not finished starting.")?;
+        if encryption.is_enabled() {
+            return Err("Encryption is already on.".into());
+        }
+        let key = encryption.begin_enable(password).map_err(|e| e.to_string())?;
+
+        let mut db_guard = lock_of(&self.db);
+        let db = match take_settled(&mut db_guard, &self.not_open_sentence()) {
+            Ok(db) => db,
+            Err(e) => {
+                let _ = encryption.abandon_pending();
+                return Err(e);
+            }
+        };
+        match database::cipher::convert(db, &path, None, Some(&key)) {
+            Ok(db) => {
+                *db_guard = Some(std::sync::Arc::new(db));
+                // Recorded only now the encrypted budget is in place and open.
+                encryption.commit_pending(key).map_err(|e| e.to_string())?;
+                let _ = database::cipher::discard_original(&path);
+                Ok(())
+            }
+            Err(failed) => {
+                let _ = encryption.abandon_pending();
+                *db_guard = failed.db.map(std::sync::Arc::new);
+                Err(format!(
+                    "Encryption was not turned on: {} Your budget has not been changed.",
+                    failed.error
+                ))
+            }
+        }
+    }
+
+    /// Decrypt the budget back to a plain file.
+    pub fn disable_encryption(&self, password: &str) -> Result<(), String> {
+        self.refuse_while_shared("turning encryption off")?;
+        let path = self.path()?;
+        let mut enc_guard = lock_of(&self.encryption);
+        let encryption = enc_guard.as_mut().ok_or("indiBudget has not finished starting.")?;
+        if !encryption.is_enabled() {
+            return Err("Encryption is already off.".into());
+        }
+        let mut db_guard = lock_of(&self.db);
+        if db_guard.is_none() {
+            return Err(self.not_open_sentence());
+        }
+        let key = encryption.begin_disable(password).map_err(|e| match e {
+            services::encryption::EncryptionError::InvalidPassword => WRONG_PASSWORD_SENTENCE.to_string(),
+            other => other.to_string(),
+        })?;
+
+        // A budget from before encryption was real is already plain.
+        if database::cipher::file_kind(&path).map_err(|e| e.to_string())? != database::cipher::FileKind::Encrypted {
+            return encryption.finish_disable().map_err(|e| e.to_string());
+        }
+
+        let db = match take_settled(&mut db_guard, &self.not_open_sentence()) {
+            Ok(db) => db,
+            Err(e) => {
+                let _ = encryption.abandon_pending();
+                return Err(e);
+            }
+        };
+        match database::cipher::convert(db, &path, Some(&key), None) {
+            Ok(db) => {
+                *db_guard = Some(std::sync::Arc::new(db));
+                encryption.finish_disable().map_err(|e| e.to_string())?;
+                let _ = database::cipher::discard_original(&path);
+                Ok(())
+            }
+            Err(failed) => {
+                let _ = encryption.abandon_pending();
+                *db_guard = failed.db.map(std::sync::Arc::new);
+                Err(format!(
+                    "Encryption was not turned off: {} Your budget is still encrypted.",
+                    failed.error
+                ))
+            }
+        }
+    }
+
+    /// Re-encrypt the budget under a new password.
+    ///
+    /// The new key is recorded as pending before the file is touched, and
+    /// made current only after; unlocking tries both, so the budget opens
+    /// whichever side of the change the computer stopped on.
+    pub fn change_encryption_password(&self, old_password: &str, new_password: &str) -> Result<(), String> {
+        let path = self.path()?;
+        let mut enc_guard = lock_of(&self.encryption);
+        let encryption = enc_guard.as_mut().ok_or("indiBudget has not finished starting.")?;
+        if !encryption.is_enabled() {
+            return Err("Encryption is not turned on.".into());
+        }
+        let db = self.open_db()?;
+        let (_old_key, new_key) = encryption.begin_change(old_password, new_password).map_err(|e| match e {
+            services::encryption::EncryptionError::InvalidPassword => {
+                "The current password is not right. Check it and try again.".to_string()
+            }
+            other => other.to_string(),
+        })?;
+        let encrypted = database::cipher::file_kind(&path).map_err(|e| e.to_string())?
+            == database::cipher::FileKind::Encrypted;
+        if encrypted {
+            if let Err(e) = db.with_connection(|conn| database::cipher::rekey(conn, &new_key)) {
+                let _ = encryption.abandon_pending();
+                return Err(format!(
+                    "The password was not changed: {e} Your budget is still under the old password."
+                ));
+            }
+        }
+        encryption.commit_pending(new_key).map_err(|e| e.to_string())
+    }
+
+    /// Rewriting the whole file needs every other user of it gone.
+    fn refuse_while_shared(&self, doing: &str) -> Result<(), String> {
+        if multiuser::status_of(self).hosting {
+            return Err(format!(
+                "Stop hosting before {doing}: other computers are using this budget. You can host it again afterwards."
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn lock_of<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Wait for every other holder of the database to let go of it, so it can be
+/// closed. Requests already under way finish first; new ones cannot start
+/// while the caller holds `AppState::db`. Hands the database back if they do
+/// not finish in time.
+fn settle(db: std::sync::Arc<Database>) -> Result<Database, std::sync::Arc<Database>> {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    let mut db = db;
+    loop {
+        match std::sync::Arc::try_unwrap(db) {
+            Ok(db) => return Ok(db),
+            Err(still_shared) if std::time::Instant::now() < deadline => {
+                db = still_shared;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(still_shared) => return Err(still_shared),
+        }
+    }
+}
+
+/// Take the open database out of its slot for converting, or leave it there
+/// and say why not.
+fn take_settled(
+    slot: &mut Option<std::sync::Arc<Database>>,
+    not_open: &str,
+) -> Result<Database, String> {
+    let db = slot.take().ok_or_else(|| not_open.to_string())?;
+    match settle(db) {
+        Ok(db) => Ok(db),
+        Err(db) => {
+            *slot = Some(db);
+            Err("indiBudget is still busy with the budget. Wait a moment and try again.".into())
+        }
     }
 }
 
@@ -238,7 +672,7 @@ where
         .db
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let db = guard.as_ref().ok_or("Database not initialized")?;
+    let db = guard.as_ref().ok_or_else(|| state.not_open_sentence())?;
     let result = f(db.as_ref());
     // Host-only commands (imports, restores, settings) write outside the
     // boundary, so they checkpoint here; free after a read.
@@ -255,39 +689,15 @@ where
         .db
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let db = guard.as_ref().ok_or("Database not initialized")?;
+    let db = guard.as_ref().ok_or_else(|| state.not_open_sentence())?;
     let result = f(db.as_ref()).map_err(|e| e.to_string());
     db.checkpoint();
     result
 }
 
-fn with_encryption<F, T>(state: &State<AppState>, f: F) -> Result<T, String>
-where
-    F: FnOnce(&EncryptionService) -> Result<T, String>,
-{
-    let guard = state
-        .encryption
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let encryption = guard.as_ref().ok_or("Encryption not initialized")?;
-    f(encryption)
-}
-
-fn with_encryption_mut<F, T>(state: &State<AppState>, f: F) -> Result<T, String>
-where
-    F: FnOnce(&mut EncryptionService) -> Result<T, String>,
-{
-    let mut guard = state
-        .encryption
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let encryption = guard.as_mut().ok_or("Encryption not initialized")?;
-    f(encryption)
-}
-
 // Initialization
 #[tauri::command]
-pub fn init_app(state: State<AppState>) -> Result<(), InitError> {
+pub fn init_app(state: State<AppState>) -> Result<Startup, InitError> {
     state.init_database()
 }
 
@@ -1707,58 +2117,46 @@ pub fn check_and_send_notifications(
 }
 
 // Encryption Commands
+//
+// Each runs off the main thread: deriving a key from a password takes a
+// noticeable fraction of a second by design, and turning encryption on or off
+// rewrites the whole budget file.
 #[tauri::command]
-pub fn get_encryption_status(
-    state: State<AppState>,
-) -> Result<services::encryption::EncryptionStatus, String> {
-    with_encryption(&state, |encryption| {
-        Ok(services::encryption::EncryptionStatus {
-            enabled: encryption.is_enabled(),
-            unlocked: encryption.is_unlocked(),
-        })
-    })
+pub fn get_encryption_status(state: State<AppState>) -> services::encryption::EncryptionStatus {
+    state.encryption_status()
 }
 
 #[tauri::command]
-pub fn enable_encryption(state: State<AppState>, password: String) -> Result<(), String> {
-    with_encryption_mut(&state, |encryption| {
-        encryption.enable(&password).map_err(|e| e.to_string())
-    })
+pub async fn enable_encryption(app: tauri::AppHandle, password: String) -> Result<(), String> {
+    multiuser::off_main_thread(app, move |state| state.enable_encryption(&password)).await
 }
 
 #[tauri::command]
-pub fn disable_encryption(state: State<AppState>, password: String) -> Result<(), String> {
-    with_encryption_mut(&state, |encryption| {
-        encryption.disable(&password).map_err(|e| e.to_string())
-    })
+pub async fn disable_encryption(app: tauri::AppHandle, password: String) -> Result<(), String> {
+    multiuser::off_main_thread(app, move |state| state.disable_encryption(&password)).await
+}
+
+/// Returns a sentence to show the person before carrying on, if any.
+#[tauri::command]
+pub async fn unlock_encryption(app: tauri::AppHandle, password: String) -> Result<Option<String>, String> {
+    multiuser::off_main_thread(app, move |state| state.unlock(&password)).await
 }
 
 #[tauri::command]
-pub fn unlock_encryption(state: State<AppState>, password: String) -> Result<(), String> {
-    with_encryption_mut(&state, |encryption| {
-        encryption.unlock(&password).map_err(|e| e.to_string())
-    })
+pub async fn lock_encryption(app: tauri::AppHandle) -> Result<(), String> {
+    multiuser::off_main_thread(app, |state| state.lock_budget()).await
 }
 
 #[tauri::command]
-pub fn lock_encryption(state: State<AppState>) -> Result<(), String> {
-    with_encryption_mut(&state, |encryption| {
-        encryption.lock();
-        Ok(())
-    })
-}
-
-#[tauri::command]
-pub fn change_encryption_password(
-    state: State<AppState>,
+pub async fn change_encryption_password(
+    app: tauri::AppHandle,
     old_password: String,
     new_password: String,
 ) -> Result<(), String> {
-    with_encryption_mut(&state, |encryption| {
-        encryption
-            .change_password(&old_password, &new_password)
-            .map_err(|e| e.to_string())
+    multiuser::off_main_thread(app, move |state| {
+        state.change_encryption_password(&old_password, &new_password)
     })
+    .await
 }
 
 // Backup Commands

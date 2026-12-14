@@ -62,7 +62,12 @@ function versioned<R>(request: R, expectedRowVersion?: number) {
 }
 
 // Initialization
-export const initApp = () => invoke<void>('init_app');
+/** What startup found: an encrypted budget waits, locked, for its password. */
+export interface Startup {
+  locked: boolean;
+}
+
+export const initApp = () => invoke<Startup>('init_app');
 export const getDatabasePath = () => invoke<string>('get_database_path');
 
 // About where *this* computer keeps its budget, so always asked locally — even
@@ -229,8 +234,15 @@ export const checkAndSendNotifications = (daysBefore: number, showAmount: boolea
   invoke<number>('check_and_send_notifications', { daysBefore, showAmount, onlyNew });
 
 // Encryption
+//
+// Status, unlocking and locking are about this computer's own budget file, so
+// they are always asked locally — even while connected to someone else's
+// budget, which locking disconnects from. Turning encryption on or off and
+// changing the password go through the door like any host-only command, so
+// they are refused while connected rather than quietly applied to this
+// computer's budget instead of the one on screen.
 export const getEncryptionStatus = () =>
-  invoke<EncryptionStatus>('get_encryption_status');
+  invokeLocal<EncryptionStatus>('get_encryption_status');
 
 export const enableEncryption = (password: string) =>
   invoke<void>('enable_encryption', { password });
@@ -238,11 +250,12 @@ export const enableEncryption = (password: string) =>
 export const disableEncryption = (password: string) =>
   invoke<void>('disable_encryption', { password });
 
+/** Resolves to a sentence to show before carrying on, if there is one. */
 export const unlockEncryption = (password: string) =>
-  invoke<void>('unlock_encryption', { password });
+  invokeLocal<string | null>('unlock_encryption', { password });
 
 export const lockEncryption = () =>
-  invoke<void>('lock_encryption');
+  invokeLocal<void>('lock_encryption');
 
 export const changeEncryptionPassword = (oldPassword: string, newPassword: string) =>
   invoke<void>('change_encryption_password', { oldPassword, newPassword });

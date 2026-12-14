@@ -66,6 +66,19 @@ describe('rpc', () => {
     expect(err.isBusy).toBe(true);
   });
 
+  it('refuses everything while the budget is locked, in words', async () => {
+    tauriInvoke.mockResolvedValueOnce({
+      status: 'err',
+      error: { kind: 'locked' },
+      sentence: 'indiBudget is locked. Enter your encryption password to open the budget.',
+    });
+    const err = (await invoke('get_accounts').catch((e) => e)) as InstanceType<typeof BoundaryError>;
+    expect(err).toBeInstanceOf(BoundaryError);
+    expect(err.isLocked).toBe(true);
+    expect(err.message).toContain('locked');
+    expect(tauriInvoke).toHaveBeenCalledTimes(1);
+  });
+
   it('lets a failure inside boundary_invoke itself propagate instead of swallowing it', async () => {
     tauriInvoke.mockRejectedValueOnce('Database not initialized');
     await expect(invoke('get_accounts')).rejects.toBe('Database not initialized');

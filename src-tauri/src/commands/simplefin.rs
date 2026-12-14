@@ -42,10 +42,10 @@ impl Drop for SyncGuard {
     }
 }
 
+/// The open budget, or the sentence saying why there is none — "locked" for
+/// an encrypted budget waiting for its password.
 fn db_of(app: &AppHandle) -> Result<Arc<Database>, String> {
-    let state = app.state::<AppState>();
-    let guard = state.db.lock().unwrap_or_else(|p| p.into_inner());
-    Ok(Arc::clone(guard.as_ref().ok_or("Database not initialized")?))
+    app.state::<AppState>().open_db()
 }
 
 /// Database and keychain work, off the async runtime's threads: a keychain
