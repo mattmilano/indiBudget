@@ -69,7 +69,10 @@ fn first_run_opens_the_database_and_the_agreement_can_be_accepted() {
 
     // main.ts: initApp(). This is the call that used to fail.
     match route(&state, "init_app", json!(null)) {
-        Routed::HostOnly => state.init_database().expect("database opens"),
+        Routed::HostOnly => {
+            let startup = state.init_database().expect("database opens");
+            assert!(!startup.locked, "a budget without encryption opens straight away");
+        }
         Routed::Handled(r) => panic!("init_app should be host-only, got {r:?}"),
     }
     assert!(

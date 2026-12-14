@@ -375,8 +375,15 @@ export interface NotificationSettings {
 }
 
 export interface EncryptionStatus {
+  /** The budget needs a password to open. */
   enabled: boolean;
+  /** The budget is open. */
   unlocked: boolean;
+  /**
+   * Encryption was turned on in a version that never actually encrypted the
+   * file; it is encrypted when next unlocked.
+   */
+  needs_upgrade: boolean;
 }
 
 export interface BackupMetadata {

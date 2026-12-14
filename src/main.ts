@@ -1,8 +1,9 @@
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
+import UnlockScreen from './components/UnlockScreen.vue';
 import router from './router';
-import { initApp } from './services/api';
+import { getEncryptionStatus, initApp } from './services/api';
 import { useTheme } from './composables/useTheme';
 import './styles.css';
 
@@ -19,7 +20,15 @@ app.use(router);
 // Initialize database BEFORE mounting the app
 // This ensures all components can fetch data in their onMounted hooks
 initApp()
-  .then(() => {
+  .then(async (startup) => {
+    // An encrypted budget stays closed until its password is given. Only the
+    // unlock screen is mounted — not the app, whose screens would ask for
+    // data straight away — and unlocking reloads the window to start again.
+    if (startup?.locked) {
+      const status = await getEncryptionStatus().catch(() => null);
+      createApp(UnlockScreen, { needsUpgrade: status?.needs_upgrade ?? false }).mount('#app');
+      return;
+    }
     app.mount('#app');
   })
   .catch((err) => {

@@ -1,3 +1,4 @@
+pub mod cipher;
 pub mod location;
 pub mod migrations;
 pub mod repository;
@@ -22,6 +23,10 @@ pub enum DatabaseError {
     InvalidData(String),
     #[error("indiBudget is already open in another window on this computer. Switch to that window, or close it before opening indiBudget again.")]
     AlreadyOpen,
+    /// The file is encrypted and the key given does not open it — or no key
+    /// was given at all.
+    #[error("The budget file could not be opened with that password.")]
+    WrongKey,
     #[error("{0}")]
     Other(String),
 }
@@ -30,8 +35,8 @@ pub type DbResult<T> = Result<T, DatabaseError>;
 
 pub struct Database {
     connection: Mutex<Connection>,
-    /// Held for as long as the database is open. See [`lock_beside`].
-    _lock: Option<File>,
+    /// Held for as long as the database is open. See [`claim`].
+    lock: Option<File>,
 }
 
 /// Claim the database for this window, through a lock file beside it.
@@ -41,7 +46,14 @@ pub struct Database {
 /// thing sharing exists to prevent. The lock is the operating system's, so it
 /// lets go by itself when the program exits, however it exits: a crash never
 /// leaves a stale lock that has to be cleared by hand.
-fn lock_beside(path: &Path) -> DbResult<File> {
+///
+/// Public because a locked, encrypted budget is claimed without being opened:
+/// the window holds the file while it waits for the password, so a second
+/// window cannot open — or start repairing — the same budget meanwhile.
+pub fn claim(path: &Path) -> DbResult<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let file = File::options()
@@ -57,20 +69,27 @@ fn lock_beside(path: &Path) -> DbResult<File> {
 }
 
 impl Database {
+    /// Open a budget that is not encrypted.
     pub fn new(path: PathBuf) -> DbResult<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
         // Before opening, so a second window never touches the file at all.
-        let lock = lock_beside(&path)?;
+        let lock = claim(&path)?;
+        Self::open_claimed(&path, None, lock)
+    }
 
-        let conn = Connection::open(&path)?;
+    /// Open a budget this window has already claimed, with its key if it is
+    /// encrypted.
+    ///
+    /// The key goes in before anything else touches the file: SQLCipher reads
+    /// it at the first access, and anything read before then would be read as
+    /// plain SQLite. A wrong key is reported as [`DatabaseError::WrongKey`]
+    /// rather than SQLite's "file is not a database".
+    pub fn open_claimed(path: &Path, key: Option<&cipher::RawKey>, lock: File) -> DbResult<Self> {
+        let conn = cipher::open_connection(path, key)?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
 
         let db = Self {
             connection: Mutex::new(conn),
-            _lock: Some(lock),
+            lock: Some(lock),
         };
 
         db.run_migrations()?;
@@ -85,7 +104,7 @@ impl Database {
 
         let db = Self {
             connection: Mutex::new(conn),
-            _lock: None,
+            lock: None,
         };
 
         db.run_migrations()?;
@@ -169,6 +188,23 @@ impl Database {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut conn)
+    }
+}
+
+impl Database {
+    /// Close the database but keep this window's claim on it.
+    ///
+    /// Everything in the write-ahead log is carried into the file first, and
+    /// closing the last connection then removes the `-wal` and `-shm` files —
+    /// which is what lets the file be swapped for a converted copy, and what
+    /// leaves nothing readable behind when an encrypted budget is locked.
+    pub fn close(mut self) -> Option<File> {
+        let _ = self.with_connection(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            Ok(())
+        });
+        self.lock.take()
+        // `self` drops here, closing the connection.
     }
 }
 

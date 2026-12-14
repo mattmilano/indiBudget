@@ -338,6 +338,9 @@ pub enum BoundaryError {
     Invalid { message: String },
     /// Anything else, already rendered into a sentence.
     Internal { message: String },
+    /// The budget is encrypted and locked on this computer; nothing can be
+    /// read or changed until it is unlocked.
+    Locked,
 }
 
 impl BoundaryError {
@@ -378,6 +381,7 @@ impl BoundaryError {
             ),
             BoundaryError::Invalid { message } => message.clone(),
             BoundaryError::Internal { message } => message.clone(),
+            BoundaryError::Locked => crate::commands::LOCKED_SENTENCE.to_string(),
         }
     }
 

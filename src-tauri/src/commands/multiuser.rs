@@ -125,12 +125,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn db_of(state: &AppState) -> Result<Arc<crate::database::Database>, String> {
-    let guard = lock(&state.db);
-    Ok(Arc::clone(guard.as_ref().ok_or("Database not initialized")?))
+    state.open_db()
 }
 
 /// Run `work` on a background thread with the app's state.
-async fn off_main_thread<T, F>(app: AppHandle, work: F) -> Result<T, String>
+pub(crate) async fn off_main_thread<T, F>(app: AppHandle, work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
@@ -615,6 +614,13 @@ pub fn invoke_on(
         return Ok(Response::err(BoundaryError::UnknownCommand {
             command: request.command,
         }));
+    }
+
+    // Nothing goes anywhere while the budget is locked — not to this
+    // computer's database, and not to a host either. Locking disconnects from
+    // any host, but this is the one door, so it is checked here regardless.
+    if state.is_locked() {
+        return Ok(Response::err(BoundaryError::Locked));
     }
 
     {
