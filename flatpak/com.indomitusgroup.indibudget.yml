@@ -1,24 +1,32 @@
 # Flatpak manifest for indiBudget, for the Indomitus Group Flatpak repository.
 #
-# It repackages the Linux .deb from the GitHub release rather than building
-# from source: the release workflow already builds and tests that binary, and
-# a source build inside flatpak-builder would need every Rust crate and npm
-# package vendored for offline use. (Flathub requires the source build; our
-# own repository does not.) See flatpak/README.md for building and publishing.
+# It repackages the Linux .deb that Tauri already builds rather than building
+# from source: a source build inside flatpak-builder would need every Rust
+# crate and npm package vendored for offline use. (Flathub requires the source
+# build; our own repository does not.)
 #
-# For each release: point the .deb source at the new version and update its
-# sha256, and add a <release> to the metainfo file.
+# Paths below were verified against the 1.1.0 .deb with `dpkg -c`, and assume
+# this manifest lives in <repo>/packaging/flatpak/.
+#
+# For each release: point the .deb source at the new version, and add a
+# <release> to the metainfo file.
 
 id: com.indomitusgroup.indibudget
 
 # The GNOME runtime provides WebKitGTK 4.1 and GTK 3, which Tauri needs.
-# Use the newest version Flathub offers:
+# Check what Flathub currently offers with:
 #   flatpak remote-ls flathub --runtime | grep org.gnome.Platform
 runtime: org.gnome.Platform
-runtime-version: '49'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 
 command: indibudget
+
+# The .deb names these after the product and the executable; Flatpak needs both
+# named after the application id, and rewrites the desktop file's Icon= to
+# match. These are top-level manifest properties, not module ones.
+rename-desktop-file: indiBudget.desktop
+rename-icon: indibudget
 
 finish-args:
   # Display and GPU.
@@ -36,44 +44,57 @@ finish-args:
   - --talk-name=org.freedesktop.secrets
   # The file chooser runs inside the sandbox, so it can only offer folders
   # granted here: Documents and Downloads, where bank statements and backups
-  # usually are. Add more (for example --filesystem=home) to taste.
+  # usually are. If imports or backups fail to reach a folder the user
+  # expects, widen this (for example --filesystem=home).
   - --filesystem=xdg-documents
   - --filesystem=xdg-download
 
 modules:
   - name: indibudget
     buildsystem: simple
+
     sources:
+      # Local build. Path is relative to this manifest.
       - type: file
+        path: ../src-tauri/target/release/bundle/deb/indiBudget_1.1.0_amd64.deb
         dest-filename: indibudget.deb
-        url: https://github.com/mattmilano/indiBudget/releases/download/v1.1.0/indiBudget_1.1.0_amd64.deb
-        # Replace with the release asset's checksum: sha256sum indiBudget_1.1.0_amd64.deb
-        sha256: 0000000000000000000000000000000000000000000000000000000000000000
         only-arches:
           - x86_64
+
+      # For a reproducible, self-contained manifest (CI, or building on a
+      # machine without the source tree), swap the block above for this one
+      # once the .deb is published, filling in the real checksum from
+      #   sha256sum indiBudget_1.1.0_amd64.deb
+      #
+      # - type: file
+      #   url: https://downloads.indomitusgroup.com/indibudget/indiBudget_1.1.0_amd64.deb
+      #   sha256: REPLACE_WITH_SHA256_OF_THE_DEB
+      #   dest-filename: indibudget.deb
+      #   only-arches:
+      #     - x86_64
+
       - type: file
         path: com.indomitusgroup.indibudget.metainfo.xml
+
     build-commands:
       - ar -x indibudget.deb
       - mkdir -p deb && tar -xf data.tar.* -C deb
 
       - install -Dm755 deb/usr/bin/indibudget /app/bin/indibudget
 
-      # The desktop file, icons and metainfo are renamed to the app ID, which
-      # is how Flatpak and software centres tie them to the app.
-      - install -Dm644 deb/usr/share/applications/indiBudget.desktop
-        /app/share/applications/com.indomitusgroup.indibudget.desktop
-      - desktop-file-edit
-        --set-icon=com.indomitusgroup.indibudget
-        /app/share/applications/com.indomitusgroup.indibudget.desktop
+      # Installed under their original names; rename-desktop-file and
+      # rename-icon at the top of this manifest rename them to the app ID
+      # during the cleanup phase.
+      - install -Dm644 deb/usr/share/applications/indiBudget.desktop -t /app/share/applications/
+
       # Tauri puts the 256-pixel icon in a folder named "256x256@2", which is
-      # not an icon-theme size; it goes in 256x256.
+      # not an icon-theme size; it goes in 256x256. The filename is left alone
+      # for rename-icon to handle.
       - |
         for icon in deb/usr/share/icons/hicolor/*/apps/indibudget.png; do
           size=$(basename "$(dirname "$(dirname "$icon")")")
           size=${size%@*}
-          install -Dm644 "$icon" "/app/share/icons/hicolor/$size/apps/com.indomitusgroup.indibudget.png"
+          install -Dm644 "$icon" "/app/share/icons/hicolor/$size/apps/indibudget.png"
         done
 
-      - install -Dm644 com.indomitusgroup.indibudget.metainfo.xml
-        /app/share/metainfo/com.indomitusgroup.indibudget.metainfo.xml
+      - install -Dm644 com.indomitusgroup.indibudget.metainfo.xml -t /app/share/metainfo/
