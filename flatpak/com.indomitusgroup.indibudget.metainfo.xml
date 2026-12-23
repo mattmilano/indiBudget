@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: what software centres (GNOME Software, KDE Discover)
+     show for indiBudget. Validate after editing with:
+       appstreamcli validate flatpak/com.indomitusgroup.indibudget.metainfo.xml -->
+<component type="desktop-application">
+  <id>com.indomitusgroup.indibudget</id>
+
+  <name>indiBudget</name>
+  <summary>Plan your household money around the days it moves</summary>
+
+  <developer id="com.indomitusgroup">
+    <name>Indomitus Group</name>
+  </developer>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <description>
+    <p>
+      indiBudget is a personal and household budget app built around a bill calendar. Every
+      transaction you have made and every bill still to come sits on the day it belongs to, so the
+      question that matters — will there be enough in the account on the 28th? — is answered at a
+      glance.
+    </p>
+    <p>
+      Your budget stays on your own computer. There is no account to create, no subscription, and
+      nothing is sent to anyone else.
+    </p>
+    <p>Features include:</p>
+    <ul>
+      <li>A bill calendar of past transactions and upcoming bills, with editable scheduled transactions</li>
+      <li>Accounts, transfers, split transactions and statement reconciliation, in twelve currencies</li>
+      <li>Budgets over five periods with rollover, and templates to start from</li>
+      <li>Automatic categorisation that recognises hundreds of merchants</li>
+      <li>Savings goals, subscription tracking and reports with PDF and CSV export</li>
+      <li>Import from CSV, Excel, OFX, QFX and QIF (the format Quicken exports), and optional SimpleFIN bank sync</li>
+      <li>Sharing one budget across a household's computers over the home network, with per-person access</li>
+      <li>Optional encryption of the whole budget file, and password-protected backups</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">com.indomitusgroup.indibudget.desktop</launchable>
+
+  <url type="homepage">https://github.com/mattmilano/indiBudget</url>
+  <url type="bugtracker">https://github.com/mattmilano/indiBudget/issues</url>
+  <url type="vcs-browser">https://github.com/mattmilano/indiBudget</url>
+
+  <categories>
+    <category>Office</category>
+    <category>Finance</category>
+  </categories>
+
+  <keywords>
+    <keyword>budget</keyword>
+    <keyword>finance</keyword>
+    <keyword>money</keyword>
+    <keyword>bills</keyword>
+    <keyword>calendar</keyword>
+    <keyword>Quicken</keyword>
+  </keywords>
+
+  <provides>
+    <binary>indibudget</binary>
+  </provides>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <!-- No violence, language, purchases or social features. Sharing is between a
+       household's own computers, never strangers, so no social rating applies. -->
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="1.1.0" date="2026-09-21">
+      <url type="details">https://github.com/mattmilano/indiBudget/releases/tag/v1.1.0</url>
+      <description>
+        <p>The first announced release.</p>
+        <ul>
+          <li>Share one budget across a household's computers, with per-person logins and access</li>
+          <li>Real encryption of the budget file, and password-protected backups</li>
+          <li>Reliable, all-or-nothing restore with a preview first</li>
+          <li>Edit scheduled transactions in place, straight from the calendar</li>
+          <li>Totals that count split purchases once and voided ones not at all</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.0" date="2026-06-24">
+      <description>
+        <p>The first release, published without an announcement.</p>
+      </description>
+    </release>
+  </releases>
+</component>

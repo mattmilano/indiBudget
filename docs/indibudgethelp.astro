@@ -697,8 +697,8 @@ import Icon from '@components/Icon.astro';
         <h3>Linux</h3>
         <p>Download the appropriate package from the releases page:</p>
         <ul>
-          <li><strong>Debian / Ubuntu / Mint:</strong> <code>sudo dpkg -i indi-budget_*.deb</code></li>
-          <li><strong>Fedora / RHEL:</strong> <code>sudo rpm -i indi-budget-*.rpm</code></li>
+          <li><strong>Debian / Ubuntu / Mint:</strong> <code>sudo apt install ./indiBudget_*_amd64.deb</code></li>
+          <li><strong>Fedora / RHEL:</strong> <code>sudo dnf install ./indiBudget-*.rpm</code></li>
           <li><strong>AppImage:</strong> Make executable and run: <code>chmod +x indiBudget-*.AppImage && ./indiBudget-*.AppImage</code></li>
         </ul>
         <p>Data is stored in <code>~/.local/share/indibudget/</code> following the XDG Base Directory Specification.</p>
@@ -780,7 +780,7 @@ import Icon from '@components/Icon.astro';
 
         <h3>Blank or white window on startup (Linux)</h3>
         <p>Some GPU drivers cause WebKitGTK rendering issues. Try launching with:</p>
-        <pre><code>WEBKIT_DISABLE_DMABUF_RENDERER=1 indi-budget</code></pre>
+        <pre><code>WEBKIT_DISABLE_DMABUF_RENDERER=1 indibudget</code></pre>
 
         <h3>Forgot encryption password</h3>
         <p>There is no way to recover an encrypted budget without its password — that is what makes the encryption real. If you have a backup, you can start again from it:</p>

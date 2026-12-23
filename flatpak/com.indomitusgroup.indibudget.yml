@@ -1,0 +1,79 @@
+# Flatpak manifest for indiBudget, for the Indomitus Group Flatpak repository.
+#
+# It repackages the Linux .deb from the GitHub release rather than building
+# from source: the release workflow already builds and tests that binary, and
+# a source build inside flatpak-builder would need every Rust crate and npm
+# package vendored for offline use. (Flathub requires the source build; our
+# own repository does not.) See flatpak/README.md for building and publishing.
+#
+# For each release: point the .deb source at the new version and update its
+# sha256, and add a <release> to the metainfo file.
+
+id: com.indomitusgroup.indibudget
+
+# The GNOME runtime provides WebKitGTK 4.1 and GTK 3, which Tauri needs.
+# Use the newest version Flathub offers:
+#   flatpak remote-ls flathub --runtime | grep org.gnome.Platform
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+
+command: indibudget
+
+finish-args:
+  # Display and GPU.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # SimpleFIN bank sync, sharing a budget over the home network (TLS on port
+  # 7420) and finding hosts on it (multicast DNS on UDP 5353).
+  - --share=network
+  # Bill reminders.
+  - --talk-name=org.freedesktop.Notifications
+  # The Secret Service (GNOME Keyring, KWallet), where the SimpleFIN access
+  # link and the key from pairing with another computer are kept.
+  - --talk-name=org.freedesktop.secrets
+  # The file chooser runs inside the sandbox, so it can only offer folders
+  # granted here: Documents and Downloads, where bank statements and backups
+  # usually are. Add more (for example --filesystem=home) to taste.
+  - --filesystem=xdg-documents
+  - --filesystem=xdg-download
+
+modules:
+  - name: indibudget
+    buildsystem: simple
+    sources:
+      - type: file
+        dest-filename: indibudget.deb
+        url: https://github.com/mattmilano/indiBudget/releases/download/v1.1.0/indiBudget_1.1.0_amd64.deb
+        # Replace with the release asset's checksum: sha256sum indiBudget_1.1.0_amd64.deb
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        only-arches:
+          - x86_64
+      - type: file
+        path: com.indomitusgroup.indibudget.metainfo.xml
+    build-commands:
+      - ar -x indibudget.deb
+      - mkdir -p deb && tar -xf data.tar.* -C deb
+
+      - install -Dm755 deb/usr/bin/indibudget /app/bin/indibudget
+
+      # The desktop file, icons and metainfo are renamed to the app ID, which
+      # is how Flatpak and software centres tie them to the app.
+      - install -Dm644 deb/usr/share/applications/indiBudget.desktop
+        /app/share/applications/com.indomitusgroup.indibudget.desktop
+      - desktop-file-edit
+        --set-icon=com.indomitusgroup.indibudget
+        /app/share/applications/com.indomitusgroup.indibudget.desktop
+      # Tauri puts the 256-pixel icon in a folder named "256x256@2", which is
+      # not an icon-theme size; it goes in 256x256.
+      - |
+        for icon in deb/usr/share/icons/hicolor/*/apps/indibudget.png; do
+          size=$(basename "$(dirname "$(dirname "$icon")")")
+          size=${size%@*}
+          install -Dm644 "$icon" "/app/share/icons/hicolor/$size/apps/com.indomitusgroup.indibudget.png"
+        done
+
+      - install -Dm644 com.indomitusgroup.indibudget.metainfo.xml
+        /app/share/metainfo/com.indomitusgroup.indibudget.metainfo.xml
