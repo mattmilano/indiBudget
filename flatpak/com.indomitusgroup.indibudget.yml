@@ -13,6 +13,9 @@
 
 id: com.indomitusgroup.indibudget
 
+# IndomitusOS installs from this branch. Without this line it would be "master".
+branch: stable
+
 # The GNOME runtime provides WebKitGTK 4.1 and GTK 3, which Tauri needs.
 # Check what Flathub currently offers with:
 #   flatpak remote-ls flathub --runtime | grep org.gnome.Platform
